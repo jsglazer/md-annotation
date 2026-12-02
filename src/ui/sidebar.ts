@@ -7,14 +7,38 @@
 // the identifiers actually present in the active note, and First/Last buttons
 // that scroll the list to either end.
 
-import type { App, WorkspaceLeaf } from 'obsidian';
+import type { App, TFile, WorkspaceLeaf } from 'obsidian';
 import { ItemView, Modal, Notice, setIcon } from 'obsidian';
 
 import { lineNumberAt, numberComments } from '../core/ordering';
 import { highlightClasses, highlightStyleVars } from '../core/settings';
 import type { Annotation } from '../core/types';
 import type { MatchResult } from '../core/matcher';
-import type MdAnnotationPlugin from '../main';
+import type { MdAnnotationSettings } from '../core/settings';
+import type { FileAnnotationState } from '../state';
+
+// Everything the sidebar needs from the plugin — a narrow host, like the
+// editor layer's EditorHost/ReadingHost/GutterHost, so the panel depends on
+// this contract rather than on the whole plugin class.
+export interface SidebarHost {
+	readonly settings: MdAnnotationSettings;
+	onStateChange(listener: () => void): () => void;
+	activeMarkdownFile(): TFile | null;
+	getState(path: string): FileAnnotationState | null;
+	consumePendingReveal(path: string): { id: string; flash: boolean; focus: boolean } | null;
+	nearestToCursor(path: string): string | null;
+	jumpToAnnotation(path: string, id: string): Promise<void>;
+	flashAnnotationInText(id: string): void;
+	setComment(path: string, id: string, comment: string): void;
+	setStatus(path: string, id: string, status: 'open' | 'closed'): void;
+	setCategory(path: string, id: string, categoryName: string): void;
+	deleteAnnotation(path: string, id: string): void;
+	deleteUnparseableLine(path: string, raw: string): void;
+	reanchorFromSelection(path: string, id: string): void;
+	repairOrphansInNote(path: string): number;
+	orphanCount(path: string): number;
+	deleteOrphansInNote(path: string): number;
+}
 
 export const SIDEBAR_VIEW_TYPE = 'md-annotation-sidebar';
 
@@ -47,10 +71,14 @@ export class AnnotationSidebarView extends ItemView {
 	// Toolbar state, kept across re-renders (the panel rebuilds on every change).
 	private searchQuery = '';
 	private categoryFilter = '';
+	// Fingerprint of everything the last full render drew from. A state
+	// change that leaves it unchanged (the usual case: a typing pause that
+	// re-resolved the note to the same places) skips the DOM rebuild.
+	private renderedKey: string | null = null;
 
 	constructor(
 		leaf: WorkspaceLeaf,
-		private plugin: MdAnnotationPlugin,
+		private plugin: SidebarHost,
 	) {
 		super(leaf);
 	}
@@ -69,6 +97,7 @@ export class AnnotationSidebarView extends ItemView {
 
 	onOpen(): Promise<void> {
 		this.freshOpen = true;
+		this.renderedKey = null;
 		this.unsubscribe = this.plugin.onStateChange(() => this.render());
 		this.render();
 		return Promise.resolve();
@@ -87,6 +116,18 @@ export class AnnotationSidebarView extends ItemView {
 		if (active && this.contentEl.contains(active) && active.tagName === 'TEXTAREA') return;
 
 		const root = this.contentEl;
+		const file = this.plugin.activeMarkdownFile();
+		const key = this.renderKey(file);
+		if (key === this.renderedKey && !this.freshOpen) {
+			// Nothing visible changed — but a reveal request still has to be
+			// honoured against the cards already on screen.
+			if (file) {
+				const reveal = this.plugin.consumePendingReveal(file.path);
+				if (reveal) this.scrollToCard(reveal.id, { flash: reveal.flash, focus: reveal.focus });
+			}
+			return;
+		}
+		this.renderedKey = key;
 		const prevScroll = root.scrollTop;
 		// A rebuild while typing in the search box would drop the caret — note
 		// where it was and restore it once the new toolbar exists.
@@ -99,7 +140,6 @@ export class AnnotationSidebarView extends ItemView {
 		this.cardEls.clear();
 		this.visibleOrder = [];
 
-		const file = this.plugin.activeMarkdownFile();
 		if (!file) {
 			root.createEl('p', { text: 'Open a note to see its annotations.', cls: 'mdann-empty' });
 			return;
@@ -176,6 +216,36 @@ export class AnnotationSidebarView extends ItemView {
 
 		this.restoreSearchFocus(searchCaret);
 		this.applyRevealOrRestore(file.path, prevScroll);
+	}
+
+	// Everything render() draws from, as one comparable string: the note,
+	// its annotations and where they resolved (line numbers included, since
+	// comment cards show them), the toolbar state, and the settings that style
+	// the cards.
+	private renderKey(file: TFile | null): string {
+		if (!file) return 'none';
+		const state = this.plugin.getState(file.path);
+		const placed: Array<[string, string, number, number]> = [];
+		if (state) {
+			for (const a of state.annotations) {
+				const o = state.outcomes.get(a.id);
+				placed.push(
+					o?.status === 'matched'
+						? [a.id, 'm', o.start, a.type === 'comment' ? lineNumberAt(state.body, o.start) : 0]
+						: [a.id, o ? o.reason : 'none', 0, 0],
+				);
+			}
+		}
+		return JSON.stringify([
+			file.path,
+			file.basename,
+			state ? state.annotations : null,
+			state ? state.unparseable : null,
+			placed,
+			this.searchQuery,
+			this.categoryFilter,
+			this.plugin.settings,
+		]);
 	}
 
 	// "Annotations (3)" normally; "Annotations (3 of 11)" while narrowed.
@@ -498,7 +568,14 @@ export class AnnotationSidebarView extends ItemView {
 				cls: 'mdann-status-icon' + (annotation.status === 'closed' ? ' is-closed' : ''),
 			});
 			statusBtn.addEventListener('click', () => {
-				this.plugin.setStatus(path, annotation.id, annotation.status === 'open' ? 'closed' : 'open');
+				// Read the status at click time: the card may be older than the
+				// last toggle (a skipped re-render, or a click during the write
+				// debounce), and toggling from a stale value would flip it the
+				// wrong way.
+				const current =
+					this.plugin.getState(path)?.annotations.find((a) => a.id === annotation.id)?.status ??
+					annotation.status;
+				this.plugin.setStatus(path, annotation.id, current === 'open' ? 'closed' : 'open');
 			});
 		}
 

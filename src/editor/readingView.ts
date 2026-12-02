@@ -21,6 +21,7 @@ import type { MdAnnotationSettings } from '../core/settings';
 import {
 	ANCHOR_CLASS,
 	HIGHLIGHT_CLASS,
+	HIGHLIGHT_STYLE_PROPS,
 	MARKER_CLASS,
 	WIDGET_HL_CLASS,
 	highlightClasses,
@@ -106,19 +107,10 @@ function collectTextSlices(root: HTMLElement): { text: string; slices: TextSlice
 export function restoreAtom(el: HTMLElement): void {
 	el.removeClass(WIDGET_HL_CLASS);
 	el.removeAttribute('data-mdann-id');
-	for (const prop of ATOM_STYLE_PROPS) el.style.removeProperty(prop);
+	for (const prop of HIGHLIGHT_STYLE_PROPS) el.style.removeProperty(prop);
 	if (el.getAttribute('style') === '') el.removeAttribute('style');
 }
 
-// Every property highlightStyleVars can set, so teardown removes exactly what
-// was added and nothing MathJax put there itself.
-const ATOM_STYLE_PROPS = [
-	'--mdann-light-fg',
-	'--mdann-light-bg',
-	'--mdann-dark-fg',
-	'--mdann-dark-bg',
-	'font-size',
-];
 
 export function unwrapHighlightSpan(span: Element): void {
 	const parent = span.parentNode;

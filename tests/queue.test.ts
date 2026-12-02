@@ -183,3 +183,94 @@ describe('WriteQueue — flush and dispose', () => {
 		expect(store.processCalls).toEqual([]);
 	});
 });
+
+describe('WriteQueue — rename inside the debounce window (audit Medium)', () => {
+	it('writes the pending edits to the NEW key, not the old one', async () => {
+		const { scheduler, store, queue } = setup(500);
+		queue.request('old.md', (t) => t + 'A');
+		scheduler.advance(200);
+		queue.rename('old.md', 'new.md');
+		expect(queue.pendingKeys()).toEqual(['new.md']);
+		scheduler.advance(500);
+		await flushMicrotasks();
+		expect(store.processCalls).toEqual(['new.md']);
+		expect(store.docs.get('new.md')).toBe('A');
+		expect(store.docs.has('old.md')).toBe(false);
+	});
+
+	it('merges with work already pending on the new key, old edits first', async () => {
+		const { scheduler, store, queue } = setup(500);
+		queue.request('old.md', (t) => t + 'A');
+		queue.request('new.md', (t) => t + 'B');
+		queue.rename('old.md', 'new.md');
+		scheduler.advance(500);
+		await flushMicrotasks();
+		expect(store.processCalls).toEqual(['new.md']);
+		expect(store.docs.get('new.md')).toBe('AB');
+	});
+
+	it('is a no-op for a key with nothing pending', async () => {
+		const { scheduler, store, queue } = setup(500);
+		queue.rename('nothing.md', 'else.md');
+		scheduler.advance(500);
+		await flushMicrotasks();
+		expect(store.processCalls).toEqual([]);
+	});
+
+	it('reports a failed write through onError instead of dropping it silently', async () => {
+		const scheduler = new FakeScheduler();
+		const errors: string[] = [];
+		const queue = new WriteQueue(
+			{
+				process: (key) => Promise.reject(new Error(`note not found: ${key}`)),
+			},
+			100,
+			scheduler,
+			(key) => errors.push(key),
+		);
+		queue.request('gone.md', (t) => t);
+		scheduler.advance(100);
+		await flushMicrotasks();
+		expect(errors).toEqual(['gone.md']);
+	});
+});
+
+describe('WriteQueue — preview of unwritten edits (audit Low: optimistic state)', () => {
+	it('applies pending mutations in order without writing', () => {
+		const { store, queue } = setup(500);
+		queue.request('n.md', (t) => t + '1');
+		queue.request('n.md', (t) => t + '2');
+		expect(queue.hasPending('n.md')).toBe(true);
+		expect(queue.preview('n.md', 'x')).toBe('x12');
+		expect(store.processCalls).toEqual([]);
+	});
+
+	it('keeps an in-flight write visible until it settles', async () => {
+		const { scheduler, store, queue } = setup(100);
+		store.block();
+		queue.request('n.md', (t) => t + 'W');
+		scheduler.advance(100);
+		await flushMicrotasks();
+		expect(queue.pendingKeys()).toEqual([]);
+		expect(queue.hasPending('n.md')).toBe(true);
+		expect(queue.preview('n.md', '')).toBe('W');
+		store.unblock();
+		await flushMicrotasks();
+		await flushMicrotasks();
+		expect(queue.hasPending('n.md')).toBe(false);
+		expect(queue.preview('n.md', 'same')).toBe('same');
+	});
+});
+
+describe('WriteQueue — discard (note deleted inside the debounce window)', () => {
+	it('drops the pending edits without writing or reporting an error', async () => {
+		const { scheduler, store, queue, errors } = setup(500);
+		queue.request('gone.md', (t) => t + 'A');
+		queue.discard('gone.md');
+		scheduler.advance(500);
+		await flushMicrotasks();
+		expect(store.processCalls).toEqual([]);
+		expect(errors).toEqual([]);
+		expect(queue.hasPending('gone.md')).toBe(false);
+	});
+});

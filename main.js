@@ -23,8 +23,7 @@ __export(main_exports, {
   default: () => MdAnnotationPlugin
 });
 module.exports = __toCommonJS(main_exports);
-var import_obsidian6 = require("obsidian");
-var import_state2 = require("@codemirror/state");
+var import_obsidian8 = require("obsidian");
 
 // src/core/types.ts
 function isRecord(v) {
@@ -97,19 +96,49 @@ var BLOCK_CLOSE = "%%";
 function isMarkerLine(line, marker) {
   return line.trimEnd() === marker;
 }
-function parseDocument(doc) {
-  const lines = doc.split("\n");
+var FENCE_RE = /^ {0,3}(`{3,}|~{3,})/;
+function fencedLines(lines) {
+  var _a, _b, _c;
+  const fenced = /* @__PURE__ */ new Set();
+  let i = 0;
+  while (i < lines.length) {
+    const open = FENCE_RE.exec((_a = lines[i]) != null ? _a : "");
+    const run = open == null ? void 0 : open[1];
+    if (run === void 0) {
+      i++;
+      continue;
+    }
+    const ch = run.charAt(0);
+    let close = -1;
+    for (let j = i + 1; j < lines.length; j++) {
+      const m = FENCE_RE.exec((_b = lines[j]) != null ? _b : "");
+      const r = m == null ? void 0 : m[1];
+      if (r !== void 0 && r.charAt(0) === ch && r.length >= run.length && ((_c = lines[j]) != null ? _c : "").trim() === r) {
+        close = j;
+        break;
+      }
+    }
+    if (close === -1) {
+      i++;
+      continue;
+    }
+    for (let k = i; k <= close; k++) fenced.add(k);
+    i = close + 1;
+  }
+  return fenced;
+}
+function locateBlock(lines) {
+  let fenced = null;
   let openIdx = -1;
   for (let i = lines.length - 1; i >= 0; i--) {
     const line = lines[i];
-    if (line !== void 0 && isMarkerLine(line, BLOCK_OPEN)) {
-      openIdx = i;
-      break;
-    }
+    if (line === void 0 || !isMarkerLine(line, BLOCK_OPEN)) continue;
+    fenced != null ? fenced : fenced = fencedLines(lines);
+    if (fenced.has(i)) continue;
+    openIdx = i;
+    break;
   }
-  if (openIdx === -1) {
-    return { body: doc, annotations: [], unparseable: [], legacyCategoryKey: false };
-  }
+  if (openIdx === -1) return null;
   let closeIdx = -1;
   for (let i = openIdx + 1; i < lines.length; i++) {
     const line = lines[i];
@@ -118,12 +147,46 @@ function parseDocument(doc) {
       break;
     }
   }
+  return { openIdx, closeIdx };
+}
+function blockRangeOf(lines, at) {
+  var _a, _b, _c, _d;
+  const lastIdx = at.closeIdx === -1 ? lines.length - 1 : at.closeIdx;
+  let start = 0;
+  for (let i = 0; i < at.openIdx; i++) start += ((_b = (_a = lines[i]) == null ? void 0 : _a.length) != null ? _b : 0) + 1;
+  let end = start;
+  for (let i = at.openIdx; i <= lastIdx; i++) {
+    end += (_d = (_c = lines[i]) == null ? void 0 : _c.length) != null ? _d : 0;
+    if (i < lastIdx) end += 1;
+  }
+  return { start, end };
+}
+function blankRange(doc, range) {
+  return doc.slice(0, range.start) + doc.slice(range.start, range.end).replace(/[^\n]/g, " ") + doc.slice(range.end);
+}
+function parseDocument(doc) {
+  const lines = doc.split("\n");
+  const at = locateBlock(lines);
+  if (at === null) {
+    return {
+      body: doc,
+      matchBody: doc,
+      blockRange: null,
+      annotations: [],
+      unparseable: [],
+      legacyCategoryKey: false
+    };
+  }
+  const { openIdx, closeIdx } = at;
+  const blockRange = blockRangeOf(lines, at);
   const contentEnd = closeIdx === -1 ? lines.length : closeIdx;
   const contentLines = lines.slice(openIdx + 1, contentEnd);
   const tailLines = closeIdx === -1 ? [] : lines.slice(closeIdx + 1);
   const tail = tailLines.join("\n");
   const bodyLines = lines.slice(0, openIdx);
-  const body = tail.trim() === "" ? bodyLines.join("\n") : bodyLines.join("\n") + "\n" + tail;
+  const hasTail = tail.trim() !== "";
+  const body = hasTail ? bodyLines.join("\n") + "\n" + tail : bodyLines.join("\n");
+  const matchBody = hasTail ? blankRange(doc, blockRange) : body;
   const annotations = [];
   const unparseable = [];
   let legacyCategoryKey = false;
@@ -143,7 +206,7 @@ function parseDocument(doc) {
       if (usesLegacyCategoryKey(parsed)) legacyCategoryKey = true;
     } else unparseable.push(raw);
   }
-  return { body, annotations, unparseable, legacyCategoryKey };
+  return { body, matchBody, blockRange, annotations, unparseable, legacyCategoryKey };
 }
 function usesLegacyCategoryKey(parsed) {
   if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) return false;
@@ -151,33 +214,14 @@ function usesLegacyCategoryKey(parsed) {
   return typeof r.category !== "string" && typeof r.format === "string";
 }
 function findBlockRange(doc) {
-  var _a, _b, _c, _d;
   const lines = doc.split("\n");
-  let openIdx = -1;
-  for (let i = lines.length - 1; i >= 0; i--) {
-    const line = lines[i];
-    if (line !== void 0 && isMarkerLine(line, BLOCK_OPEN)) {
-      openIdx = i;
-      break;
-    }
-  }
-  if (openIdx === -1) return null;
-  let closeIdx = lines.length - 1;
-  for (let i = openIdx + 1; i < lines.length; i++) {
-    const line = lines[i];
-    if (line !== void 0 && isMarkerLine(line, BLOCK_CLOSE)) {
-      closeIdx = i;
-      break;
-    }
-  }
-  let start = 0;
-  for (let i = 0; i < openIdx; i++) start += ((_b = (_a = lines[i]) == null ? void 0 : _a.length) != null ? _b : 0) + 1;
-  let end = start;
-  for (let i = openIdx; i <= closeIdx; i++) {
-    end += (_d = (_c = lines[i]) == null ? void 0 : _c.length) != null ? _d : 0;
-    if (i < closeIdx) end += 1;
-  }
-  return { start, end };
+  const at = locateBlock(lines);
+  return at === null ? null : blockRangeOf(lines, at);
+}
+function touchesBlock(block, from, to) {
+  if (block === null) return false;
+  if (from === to) return from > block.start && from <= block.end;
+  return from < block.end && to > block.start;
 }
 function serializeAnnotationLine(a) {
   const out = {
@@ -198,7 +242,7 @@ function serializeAnnotationLine(a) {
       if (!known.has(key)) out[key] = a.extras[key];
     }
   }
-  return JSON.stringify(out);
+  return JSON.stringify(out).replace(/%/g, "\\u0025");
 }
 function composeDocument(body, annotations, unparseable) {
   if (annotations.length === 0 && unparseable.length === 0) return body;
@@ -274,8 +318,21 @@ function clone(a) {
   return { ...structuredClone(a), format: a.category };
 }
 var CATEGORY_COMMAND_PREFIX = "md-annotation:apply-";
-function createApi(vault, getCategoryNames) {
+function createApi(vault, getCategoryNames, live = () => null) {
   const getCategoryCommandId = (categoryName) => getCategoryNames().includes(categoryName) ? `${CATEGORY_COMMAND_PREFIX}${categoryName}` : null;
+  const diskCache = /* @__PURE__ */ new Map();
+  const fromDisk = async (file) => {
+    const hit = diskCache.get(file.path);
+    if (hit && hit.mtime === file.stat.mtime) return hit.annotations;
+    const doc = await vault.cachedRead(file);
+    const annotations = doc.includes(BLOCK_OPEN) ? parseDocument(doc).annotations : [];
+    diskCache.set(file.path, { mtime: file.stat.mtime, annotations });
+    return annotations;
+  };
+  const annotationsOf = async (file) => {
+    var _a;
+    return (_a = live(file.path)) != null ? _a : await fromDisk(file);
+  };
   return {
     getCategoryNames,
     getCategoryCommandId,
@@ -284,30 +341,46 @@ function createApi(vault, getCategoryNames) {
     async getAnnotations(path) {
       const file = vault.getFileByPath(path);
       if (!file || file.extension !== "md") return [];
-      const doc = await vault.cachedRead(file);
-      return parseDocument(doc).annotations.map(clone);
+      return (await annotationsOf(file)).map(clone);
     },
     async getAllAnnotations() {
       const out = [];
+      const present = /* @__PURE__ */ new Set();
       for (const file of vault.getMarkdownFiles()) {
-        const doc = await vault.cachedRead(file);
-        if (!doc.includes(BLOCK_OPEN)) continue;
-        const annotations = parseDocument(doc).annotations;
+        present.add(file.path);
+        const annotations = await annotationsOf(file);
         if (annotations.length > 0) {
           out.push({ path: file.path, annotations: annotations.map(clone) });
         }
       }
+      for (const path of [...diskCache.keys()]) if (!present.has(path)) diskCache.delete(path);
       return out;
     }
   };
 }
 
+// src/clipboard.ts
+var import_obsidian = require("obsidian");
+
 // src/core/annotation.ts
+var ID_RANDOM_CHARS = 8;
 function generateAnnotationId(nowMs, random) {
   const t = Math.max(0, Math.floor(nowMs)).toString(36);
-  const clamped = Math.min(Math.max(random, 0), 0.9999999);
-  const r = Math.floor(clamped * 36 ** 4).toString(36).padStart(4, "0");
+  const span = 36 ** ID_RANDOM_CHARS;
+  const clamped = Math.min(Math.max(random, 0), 1 - 1 / span);
+  const r = Math.floor(clamped * span).toString(36).padStart(ID_RANDOM_CHARS, "0");
   return `${t}-${r}`;
+}
+function generateUniqueIds(count, nowMs, random, taken = /* @__PURE__ */ new Set()) {
+  const seen = new Set(taken);
+  const out = [];
+  while (out.length < count) {
+    const id = generateAnnotationId(nowMs, random());
+    if (seen.has(id)) continue;
+    seen.add(id);
+    out.push(id);
+  }
+  return out;
 }
 function formatTimestamp(nowMs) {
   return new Date(nowMs).toISOString();
@@ -326,6 +399,25 @@ function createAnnotation(input) {
     dateModified: created,
     dateClosed: null
   };
+}
+
+// src/core/overlap.ts
+function rangesConflict(from, to, start, end) {
+  const newPoint = from === to;
+  const oldPoint = start === end;
+  if (newPoint && oldPoint) return false;
+  if (newPoint) return from > start && from < end;
+  if (oldPoint) return start > from && start < to;
+  return from < end && to > start;
+}
+function findConflictingAnnotation(annotations, outcomes, from, to, ignoreId = null) {
+  for (const annotation of annotations) {
+    if (annotation.id === ignoreId) continue;
+    const outcome = outcomes.get(annotation.id);
+    if ((outcome == null ? void 0 : outcome.status) !== "matched") continue;
+    if (rangesConflict(from, to, outcome.start, outcome.end)) return annotation;
+  }
+  return null;
 }
 
 // src/core/matcher.ts
@@ -547,49 +639,310 @@ function resolveSelector(text, selector, minConfidence = HIGH_CONFIDENCE) {
 function repairSelector(text, selector) {
   return resolveSelector(text, selector, REPAIR_CONFIDENCE);
 }
-function resolveSelectors(text, selectors) {
+var ResolveCache = class {
+  constructor() {
+    this.text = null;
+    this.orphans = /* @__PURE__ */ new Map();
+  }
+  lookup(text, selector) {
+    if (text !== this.text) return void 0;
+    return this.orphans.get(selectorKey(selector));
+  }
+  remember(text, selector, result) {
+    if (text !== this.text) {
+      this.text = text;
+      this.orphans.clear();
+    }
+    this.orphans.set(selectorKey(selector), result);
+  }
+  // A new text invalidates everything, even before anything is remembered.
+  begin(text) {
+    if (text === this.text) return;
+    this.text = text;
+    this.orphans.clear();
+  }
+};
+function selectorKey(selector) {
+  return JSON.stringify([selector.exact, selector.prefix, selector.suffix]);
+}
+function resolveSelectors(text, selectors, cache = null) {
+  cache == null ? void 0 : cache.begin(text);
   const out = /* @__PURE__ */ new Map();
   for (const { id, selector } of selectors) {
-    out.set(id, resolveSelector(text, selector));
+    const known = cache == null ? void 0 : cache.lookup(text, selector);
+    if (known) {
+      out.set(id, known);
+      continue;
+    }
+    const result = resolveSelector(text, selector);
+    if (result.status === "orphaned") cache == null ? void 0 : cache.remember(text, selector, result);
+    out.set(id, result);
   }
   return out;
 }
 
-// src/core/ordering.ts
-function numberComments(annotations, outcomes) {
-  const matched = [];
-  for (const a of annotations) {
-    if (a.type !== "comment") continue;
-    const outcome = outcomes.get(a.id);
-    if ((outcome == null ? void 0 : outcome.status) === "matched") matched.push({ id: a.id, start: outcome.start });
+// src/core/transfer.ts
+function buildTransfer(body, placed, from, to) {
+  const start = Math.max(0, Math.min(from, to));
+  const end = Math.min(body.length, Math.max(from, to));
+  const annotations = [];
+  for (const { annotation, start: aStart, end: aEnd } of placed) {
+    const point = aStart === aEnd;
+    if (point) {
+      if (aStart < start || aStart > end) continue;
+    } else if (aEnd <= start || aStart >= end) {
+      continue;
+    }
+    const clippedStart = Math.max(aStart, start) - start;
+    const clippedEnd = Math.min(aEnd, end) - start;
+    const carried = {
+      start: clippedStart,
+      end: clippedEnd,
+      type: annotation.type,
+      category: annotation.category,
+      comment: annotation.comment,
+      author: annotation.author,
+      status: annotation.status,
+      // Preserved: when the highlight was first made is a fact about the
+      // annotation, not about this copy. dateModified is set at paste.
+      dateCreate: annotation.dateCreate,
+      dateClosed: annotation.dateClosed
+    };
+    if (annotation.extras) carried.extras = { ...annotation.extras };
+    annotations.push(carried);
   }
-  matched.sort((x, y) => x.start - y.start);
-  const map = /* @__PURE__ */ new Map();
-  matched.forEach((m, i) => map.set(m.id, i + 1));
-  return map;
+  annotations.sort((a, b) => a.start - b.start || a.end - b.end);
+  return { version: 1, text: body.slice(start, end), annotations };
 }
-function lineNumberAt(body, offset) {
-  const clamped = Math.max(0, Math.min(offset, body.length));
-  let line = 1;
-  for (let i = 0; i < clamped; i++) {
-    if (body.charCodeAt(i) === 10) line++;
+function transferToAnnotations(transfer, ctx) {
+  const out = [];
+  for (const [i, carried] of transfer.annotations.entries()) {
+    const id = ctx.ids[i];
+    if (id === void 0 || id === "") continue;
+    const start = ctx.insertOffset + carried.start;
+    const end = ctx.insertOffset + carried.end;
+    if (start < 0 || end > ctx.body.length || end < start) continue;
+    const annotation = {
+      id,
+      type: carried.type,
+      category: carried.category,
+      selector: captureSelector(ctx.body, start, end),
+      comment: carried.comment,
+      author: carried.author,
+      status: carried.status,
+      dateCreate: carried.dateCreate,
+      dateModified: ctx.nowIso,
+      dateClosed: carried.dateClosed
+    };
+    if (carried.extras) annotation.extras = { ...carried.extras };
+    out.push(annotation);
   }
-  return line;
+  return out;
 }
-function nearestAnnotationId(annotations, outcomes, offset) {
-  let best = null;
-  let bestDist = Number.POSITIVE_INFINITY;
-  for (const a of annotations) {
-    const outcome = outcomes.get(a.id);
+
+// src/clipboard.ts
+var AnnotationClipboard = class {
+  constructor(host) {
+    this.host = host;
+    // The last "Copy selection with annotations": the copied text plus the
+    // annotations covering it. Held in memory only — it is provenance for a
+    // paste in this session, not a document, so it deliberately does not
+    // survive a restart (and does not cross into another Obsidian window).
+    this.transfer = null;
+  }
+  // Stashes the selected text together with every annotation covering it,
+  // and puts the plain text on the system clipboard so an ordinary Ctrl+V
+  // still does the obvious thing.
+  copy(editor, ctx) {
+    var _a, _b;
+    const path = (_a = ctx.file) == null ? void 0 : _a.path;
+    if (path === void 0) return;
+    const from = editor.posToOffset(editor.getCursor("from"));
+    const to = editor.posToOffset(editor.getCursor("to"));
+    if (from === to) {
+      new import_obsidian.Notice("Select some text to copy");
+      return;
+    }
+    const note = this.host.readEditorNote(path, editor.getValue());
+    if (to > note.body.length || touchesBlock(note.blockRange, from, to)) {
+      new import_obsidian.Notice("The annotation block itself cannot be copied with annotations");
+      return;
+    }
+    const transfer = buildTransfer(note.body, placedIn(note), from, to);
+    this.transfer = transfer;
+    void ((_b = navigator.clipboard) == null ? void 0 : _b.writeText(transfer.text).catch(() => void 0));
+    const n = transfer.annotations.length;
+    new import_obsidian.Notice(
+      n === 0 ? "Copied \u2014 no annotations in the selection" : `Copied with ${n} annotation${n === 1 ? "" : "s"}`
+    );
+  }
+  // Inserts the stashed text at the cursor and writes its annotations into
+  // the destination note, re-anchored against the text as it now reads
+  // there. Pasting INTO an existing annotation still pastes the text, but
+  // its annotations are left behind — an annotation is never nested inside
+  // another one.
+  paste(editor, ctx) {
+    var _a;
+    const path = (_a = ctx.file) == null ? void 0 : _a.path;
+    if (path === void 0) return;
+    const transfer = this.transfer;
+    if (!transfer) {
+      new import_obsidian.Notice("Nothing copied yet \u2014 copy a selection with annotations first");
+      return;
+    }
+    const from = editor.posToOffset(editor.getCursor("from"));
+    const to = editor.posToOffset(editor.getCursor("to"));
+    const before = this.host.readEditorNote(path, editor.getValue());
+    if (to > before.body.length || touchesBlock(before.blockRange, from, to)) {
+      new import_obsidian.Notice("Cannot paste into the annotation block");
+      return;
+    }
+    const conflict = transfer.annotations.length > 0 ? findConflictingAnnotation(before.annotations, before.outcomes, from, to) : null;
+    editor.replaceSelection(transfer.text);
+    if (conflict) {
+      new import_obsidian.Notice(
+        "Pasted the text only \u2014 its annotations would land inside an existing annotation"
+      );
+      return;
+    }
+    const after = this.host.readEditorNote(path, editor.getValue());
+    const nowMs = Date.now();
+    const annotations = transferToAnnotations(transfer, {
+      body: after.body,
+      insertOffset: from,
+      ids: generateUniqueIds(
+        transfer.annotations.length,
+        nowMs,
+        Math.random,
+        new Set(after.annotations.map((a) => a.id))
+      ),
+      nowIso: formatTimestamp(nowMs)
+    });
+    const placed = [];
+    for (const [i, annotation] of annotations.entries()) {
+      const carried = transfer.annotations[i];
+      if (!carried) continue;
+      placed.push({ annotation, start: from + carried.start, end: from + carried.end });
+    }
+    if (placed.length > 0) this.host.addPlaced(path, placed);
+    const n = placed.length;
+    new import_obsidian.Notice(
+      n === 0 ? "Pasted \u2014 no annotations travelled with the text" : `Pasted with ${n} annotation${n === 1 ? "" : "s"}`
+    );
+  }
+};
+function placedIn(note) {
+  const placed = [];
+  for (const annotation of note.annotations) {
+    const outcome = note.outcomes.get(annotation.id);
     if ((outcome == null ? void 0 : outcome.status) !== "matched") continue;
-    const dist = offset < outcome.start ? outcome.start - offset : offset > outcome.end ? offset - outcome.end : 0;
-    if (dist < bestDist) {
-      bestDist = dist;
-      best = a.id;
+    placed.push({ annotation, start: outcome.start, end: outcome.end });
+  }
+  return placed;
+}
+
+// src/core/orphans.ts
+function isOrphaned(outcome) {
+  return !outcome || outcome.status === "orphaned";
+}
+function orphanIds(annotations, outcomes) {
+  return annotations.filter((a) => isOrphaned(outcomes.get(a.id))).map((a) => a.id);
+}
+var OrphanTracker = class {
+  constructor(scheduler, delayMs, enabled, onSettled) {
+    this.scheduler = scheduler;
+    this.delayMs = delayMs;
+    this.enabled = enabled;
+    this.onSettled = onSettled;
+    this.known = /* @__PURE__ */ new Map();
+    this.pending = /* @__PURE__ */ new Map();
+    this.timers = /* @__PURE__ */ new Map();
+  }
+  track(path, annotations, outcomes) {
+    var _a;
+    const nowOrphaned = new Set(orphanIds(annotations, outcomes));
+    const previously = this.known.get(path);
+    this.known.set(path, nowOrphaned);
+    if (!this.enabled()) return;
+    if (previously === void 0) return;
+    const pending = (_a = this.pending.get(path)) != null ? _a : /* @__PURE__ */ new Set();
+    for (const id of [...pending]) {
+      if (!nowOrphaned.has(id)) pending.delete(id);
+    }
+    for (const id of nowOrphaned) {
+      if (!previously.has(id)) pending.add(id);
+    }
+    this.clearTimer(path);
+    if (pending.size === 0) {
+      this.pending.delete(path);
+      return;
+    }
+    this.pending.set(path, pending);
+    this.timers.set(
+      path,
+      this.scheduler.set(() => {
+        var _a2;
+        this.timers.delete(path);
+        const ids = [...(_a2 = this.pending.get(path)) != null ? _a2 : []];
+        this.pending.delete(path);
+        if (ids.length > 0) this.onSettled(path, ids);
+      }, this.delayMs)
+    );
+  }
+  // The ids were deleted on purpose — they are no longer "known orphans".
+  drop(path, ids) {
+    const known = this.known.get(path);
+    const pending = this.pending.get(path);
+    for (const id of ids) {
+      known == null ? void 0 : known.delete(id);
+      pending == null ? void 0 : pending.delete(id);
     }
   }
-  return best;
-}
+  forget(path) {
+    this.clearTimer(path);
+    this.pending.delete(path);
+    this.known.delete(path);
+  }
+  // A renamed note keeps its history: what was already orphaned stays
+  // "already known", and a prompt still waiting moves with it.
+  rename(oldPath, newPath) {
+    if (oldPath === newPath) return;
+    const known = this.known.get(oldPath);
+    const pending = this.pending.get(oldPath);
+    const hadTimer = this.timers.has(oldPath);
+    this.forget(oldPath);
+    this.forget(newPath);
+    if (known) this.known.set(newPath, known);
+    if (pending && pending.size > 0) {
+      this.pending.set(newPath, pending);
+      if (hadTimer) {
+        this.timers.set(
+          newPath,
+          this.scheduler.set(() => {
+            var _a;
+            this.timers.delete(newPath);
+            const ids = [...(_a = this.pending.get(newPath)) != null ? _a : []];
+            this.pending.delete(newPath);
+            if (ids.length > 0) this.onSettled(newPath, ids);
+          }, this.delayMs)
+        );
+      }
+    }
+  }
+  dispose() {
+    for (const timer of this.timers.values()) this.scheduler.clear(timer);
+    this.timers.clear();
+    this.pending.clear();
+    this.known.clear();
+  }
+  clearTimer(path) {
+    const timer = this.timers.get(path);
+    if (timer !== void 0) {
+      this.scheduler.clear(timer);
+      this.timers.delete(path);
+    }
+  }
+};
 
 // src/core/queue.ts
 var WriteQueue = class {
@@ -599,6 +952,9 @@ var WriteQueue = class {
     this.scheduler = scheduler;
     this.onError = onError;
     this.pending = /* @__PURE__ */ new Map();
+    // Mutations that have left the debounce window but whose write has not
+    // settled yet, per key — still "unwritten" as far as a reader is concerned.
+    this.inflight = /* @__PURE__ */ new Map();
     // Global write chain — every write appends here, giving strict sequencing.
     this.chain = Promise.resolve();
     this.disposed = false;
@@ -618,6 +974,55 @@ var WriteQueue = class {
       timer: this.scheduler.set(() => this.fire(key), this.delayMs)
     });
   }
+  // Move everything still waiting for `oldKey` onto `newKey` (a file was
+  // renamed inside the debounce window). Without this the timer would fire
+  // against a path that no longer exists and the edits would be lost. When
+  // `newKey` already has pending work, oldKey's mutations run first — they
+  // were requested first.
+  rename(oldKey, newKey) {
+    if (oldKey === newKey) return;
+    const entry = this.pending.get(oldKey);
+    if (!entry) return;
+    this.scheduler.clear(entry.timer);
+    this.pending.delete(oldKey);
+    const existing = this.pending.get(newKey);
+    if (existing) {
+      this.scheduler.clear(existing.timer);
+      entry.mutations.push(...existing.mutations);
+    }
+    entry.timer = this.scheduler.set(() => this.fire(newKey), this.delayMs);
+    this.pending.set(newKey, entry);
+  }
+  // Drop everything still waiting for `key` (its file was deleted: there is
+  // nothing left to write to, and reporting that as a failed write would
+  // only alarm the user who just deleted it).
+  discard(key) {
+    const entry = this.pending.get(key);
+    if (!entry) return;
+    this.scheduler.clear(entry.timer);
+    this.pending.delete(key);
+  }
+  // True while `key` has mutations that are queued or being written.
+  hasPending(key) {
+    return this.pending.has(key) || this.inflight.has(key);
+  }
+  // `text` as it will read once every unwritten mutation for `key` has been
+  // applied (in-flight ones first, then the debounced ones, in order). Lets
+  // a reader that re-parses the note before the write lands see the edits
+  // it has already been promised. Every mutation the plugin queues is a
+  // pure, idempotent block rewrite, so applying one here and again on the
+  // real write is harmless.
+  preview(key, text) {
+    var _a, _b, _c;
+    let out = text;
+    for (const batch of (_a = this.inflight.get(key)) != null ? _a : []) for (const m of batch) out = m(out);
+    for (const m of (_c = (_b = this.pending.get(key)) == null ? void 0 : _b.mutations) != null ? _c : []) out = m(out);
+    return out;
+  }
+  // Keys with mutations still inside their debounce window.
+  pendingKeys() {
+    return [...this.pending.keys()];
+  }
   get pendingCount() {
     return this.pending.size;
   }
@@ -635,16 +1040,28 @@ var WriteQueue = class {
     this.disposed = true;
     for (const entry of this.pending.values()) this.scheduler.clear(entry.timer);
     this.pending.clear();
+    this.inflight.clear();
   }
   fire(key) {
+    var _a;
     const entry = this.pending.get(key);
     if (!entry) return;
     this.pending.delete(key);
     const mutations = entry.mutations;
     const combined = (text) => mutations.reduce((acc, m) => m(acc), text);
+    const batches = (_a = this.inflight.get(key)) != null ? _a : [];
+    batches.push(mutations);
+    this.inflight.set(key, batches);
+    const settle = () => {
+      const list = this.inflight.get(key);
+      if (!list) return;
+      const idx = list.indexOf(mutations);
+      if (idx !== -1) list.splice(idx, 1);
+      if (list.length === 0) this.inflight.delete(key);
+    };
     this.chain = this.chain.then(() => this.io.process(key, combined)).catch((error) => {
       this.onError(key, error);
-    });
+    }).finally(settle);
   }
 };
 
@@ -996,6 +1413,13 @@ function gutterStyleVars(annotationType, categoryName, settings) {
   if (isValidFontSize(gutterFontSize)) vars["font-size"] = gutterFontSize.trim();
   return vars;
 }
+var HIGHLIGHT_STYLE_PROPS = [
+  "--mdann-light-fg",
+  "--mdann-light-bg",
+  "--mdann-dark-fg",
+  "--mdann-dark-bg",
+  "font-size"
+];
 var GUTTER_STYLE_PROPS = [
   "--mdann-g-light-fg",
   "--mdann-g-light-bg",
@@ -1016,63 +1440,79 @@ function markerClasses() {
   return `${MARKER_CLASS} ${COMMENT_CLASS}`;
 }
 
-// src/core/transfer.ts
-function buildTransfer(body, placed, from, to) {
-  const start = Math.max(0, Math.min(from, to));
-  const end = Math.min(body.length, Math.max(from, to));
-  const annotations = [];
-  for (const { annotation, start: aStart, end: aEnd } of placed) {
-    const point = aStart === aEnd;
-    if (point) {
-      if (aStart < start || aStart > end) continue;
-    } else if (aEnd <= start || aStart >= end) {
-      continue;
-    }
-    const clippedStart = Math.max(aStart, start) - start;
-    const clippedEnd = Math.min(aEnd, end) - start;
-    const carried = {
-      start: clippedStart,
-      end: clippedEnd,
-      type: annotation.type,
-      category: annotation.category,
-      comment: annotation.comment,
-      author: annotation.author,
-      status: annotation.status,
-      // Preserved: when the highlight was first made is a fact about the
-      // annotation, not about this copy. dateModified is set at paste.
-      dateCreate: annotation.dateCreate,
-      dateClosed: annotation.dateClosed
-    };
-    if (annotation.extras) carried.extras = { ...annotation.extras };
-    annotations.push(carried);
-  }
-  annotations.sort((a, b) => a.start - b.start || a.end - b.end);
-  return { version: 1, text: body.slice(start, end), annotations };
+// src/core/text.ts
+function excerpt(text, max) {
+  const flat = text.replace(/\s+/g, " ").trim();
+  if (flat.length <= max) return flat;
+  const cut = flat.slice(0, max);
+  const space = cut.lastIndexOf(" ");
+  return (space > max / 2 ? cut.slice(0, space) : cut) + "\u2026";
 }
-function transferToAnnotations(transfer, ctx) {
-  const out = [];
-  for (const [i, carried] of transfer.annotations.entries()) {
-    const id = ctx.ids[i];
-    if (id === void 0 || id === "") continue;
-    const start = ctx.insertOffset + carried.start;
-    const end = ctx.insertOffset + carried.end;
-    if (start < 0 || end > ctx.body.length || end < start) continue;
-    const annotation = {
-      id,
-      type: carried.type,
-      category: carried.category,
-      selector: captureSelector(ctx.body, start, end),
-      comment: carried.comment,
-      author: carried.author,
-      status: carried.status,
-      dateCreate: carried.dateCreate,
-      dateModified: ctx.nowIso,
-      dateClosed: carried.dateClosed
-    };
-    if (carried.extras) annotation.extras = { ...carried.extras };
-    out.push(annotation);
+function minimalChange(current, next) {
+  if (current === next) return null;
+  let start = 0;
+  const shortest = Math.min(current.length, next.length);
+  while (start < shortest && current[start] === next[start]) start++;
+  let endCurrent = current.length;
+  let endNext = next.length;
+  while (endCurrent > start && endNext > start && current[endCurrent - 1] === next[endNext - 1]) {
+    endCurrent--;
+    endNext--;
   }
-  return out;
+  return { from: start, to: endCurrent, insert: next.slice(start, endNext) };
+}
+
+// src/editor/applyEdit.ts
+var import_state = require("@codemirror/state");
+function applyThroughEditors(views, pathOf, path, mutate) {
+  for (const view of views) {
+    if (pathOf(view) !== path) continue;
+    const current = view.state.doc.toString();
+    const change = minimalChange(current, mutate(current));
+    if (change === null) return true;
+    view.dispatch({
+      changes: change,
+      annotations: import_state.Transaction.addToHistory.of(false)
+    });
+    return true;
+  }
+  return false;
+}
+
+// src/core/ordering.ts
+function numberComments(annotations, outcomes) {
+  const matched = [];
+  for (const a of annotations) {
+    if (a.type !== "comment") continue;
+    const outcome = outcomes.get(a.id);
+    if ((outcome == null ? void 0 : outcome.status) === "matched") matched.push({ id: a.id, start: outcome.start });
+  }
+  matched.sort((x, y) => x.start - y.start);
+  const map = /* @__PURE__ */ new Map();
+  matched.forEach((m, i) => map.set(m.id, i + 1));
+  return map;
+}
+function lineNumberAt(body, offset) {
+  const clamped = Math.max(0, Math.min(offset, body.length));
+  let line = 1;
+  for (let i = 0; i < clamped; i++) {
+    if (body.charCodeAt(i) === 10) line++;
+  }
+  return line;
+}
+function nearestAnnotationId(annotations, outcomes, offset) {
+  let best = null;
+  let bestDist = Number.POSITIVE_INFINITY;
+  for (const a of annotations) {
+    const outcome = outcomes.get(a.id);
+    if ((outcome == null ? void 0 : outcome.status) !== "matched") continue;
+    const dist = offset < outcome.start ? outcome.start - offset : offset > outcome.end ? offset - outcome.end : 0;
+    if (dist < bestDist) {
+      bestDist = dist;
+      best = a.id;
+    }
+  }
+  return best;
 }
 
 // src/editor/gutterCards.ts
@@ -1118,7 +1558,7 @@ var CardLayers = class {
     }
     const label = commentNumber === void 0 ? "" : String(commentNumber);
     if (card.num.textContent !== label) card.num.textContent = label;
-    const placeholder = annotation.type === "comment" ? "Comment\u2026" : excerpt(annotation.selector.exact);
+    const placeholder = annotation.type === "comment" ? "Comment\u2026" : excerpt(annotation.selector.exact, PLACEHOLDER_MAX) || "Note\u2026";
     if (card.text.placeholder !== placeholder) card.text.placeholder = placeholder;
     if (this.doc.activeElement !== card.text && card.rendered !== annotation.comment) {
       card.text.value = annotation.comment;
@@ -1139,18 +1579,29 @@ var CardLayers = class {
       this.cards.delete(id);
     }
   }
-  // Grow one note box to fit its text. This is the one place a write precedes
-  // a read, so callers confine it to their measure phase; it is skipped when
-  // neither the text, the available width, nor the font size has changed —
-  // the font size lives on card.root (font: inherit on the textarea), so it
-  // has to be part of the cache key too, or a size-only settings change
-  // leaves the box stuck at its old height.
-  autoSize(card) {
-    const key = `${card.text.clientWidth} ${card.root.style.fontSize} ${card.text.value}`;
-    if (card.sizedFor === key) return;
-    card.text.setCssProps({ height: "0px" });
-    card.text.setCssProps({ height: `${card.text.scrollHeight}px` });
-    card.sizedFor = key;
+  // Grow every note box that needs it to fit its text, in batched phases —
+  // all reads, then all collapses, then all scrollHeight reads, then all
+  // final heights — so the browser reflows once for the whole set instead of
+  // once per card. Callers confine this to their measure phase. A card is
+  // skipped when neither its text, the available width, nor the font size
+  // has changed (the font size lives on card.root — font: inherit on the
+  // textarea — so it is part of the cache key, or a size-only settings
+  // change would leave the box stuck at its old height).
+  autoSizeAll(cards) {
+    const todo = [];
+    for (const card of cards) {
+      const key = `${card.text.clientWidth} ${card.root.style.fontSize} ${card.text.value}`;
+      if (card.sizedFor !== key) todo.push({ card, key });
+    }
+    if (todo.length === 0) return;
+    for (const { card } of todo) card.text.addClass("mdann-gutter-text-measuring");
+    const heights = todo.map(({ card }) => card.text.scrollHeight);
+    todo.forEach(({ card, key }, i) => {
+      var _a;
+      card.text.removeClass("mdann-gutter-text-measuring");
+      card.text.setCssProps({ height: `${(_a = heights[i]) != null ? _a : 0}px` });
+      card.sizedFor = key;
+    });
   }
   // Cards want to sit level with their anchor; when two would overlap the
   // lower one is pushed down, and its leader stretches back up to the line it
@@ -1296,11 +1747,6 @@ function activeGutterSides(settings, open) {
   const active = (side) => open.annotations && settings.gutterAnnotationsSide === side || open.comments && settings.gutterCommentsSide === side;
   return { left: active("left"), right: active("right") };
 }
-function excerpt(text) {
-  const flat = text.replace(/\s+/g, " ").trim();
-  if (flat === "") return "Note\u2026";
-  return flat.length > PLACEHOLDER_MAX ? `${flat.slice(0, PLACEHOLDER_MAX)}\u2026` : flat;
-}
 function applyStyleProps(el, vars) {
   for (const prop of GUTTER_STYLE_PROPS) {
     if (!(prop in vars)) el.style.removeProperty(prop);
@@ -1437,20 +1883,16 @@ var EditorGutter = class {
     const originX = scrollRect.left - scroller.scrollLeft;
     const originY = scrollRect.top - scroller.scrollTop;
     const items = [];
+    const shown = [];
     for (const [id, card] of this.cards.cards) {
       const anchor = this.anchors.get(id);
       const coords = anchor === void 0 ? null : anchorCoords(view, id, anchor);
-      if (!coords) {
-        items.push({ id, side: card.side, anchorY: null, height: 0 });
-        continue;
-      }
-      this.cards.autoSize(card);
-      items.push({
-        id,
-        side: card.side,
-        anchorY: coords.top - originY,
-        height: card.root.offsetHeight
-      });
+      if (!coords) items.push({ id, side: card.side, anchorY: null, height: 0 });
+      else shown.push({ id, card, top: coords.top });
+    }
+    this.cards.autoSizeAll(shown.map((s) => s.card));
+    for (const { id, card, top } of shown) {
+      items.push({ id, side: card.side, anchorY: top - originY, height: card.root.offsetHeight });
     }
     const style = (_a = this.doc.defaultView) == null ? void 0 : _a.getComputedStyle(view.contentDOM);
     const strip = (value) => {
@@ -1493,9 +1935,9 @@ function anchorCoords(view, id, pos) {
 }
 
 // src/editor/livePreview.ts
-var import_state = require("@codemirror/state");
+var import_state2 = require("@codemirror/state");
 var import_view = require("@codemirror/view");
-var import_obsidian = require("obsidian");
+var import_obsidian2 = require("obsidian");
 
 // src/core/tables.ts
 var DELIMITER_ROW = /^\s*\|?\s*:?-{1,}:?\s*(\|\s*:?-{1,}:?\s*)*\|?\s*$/;
@@ -1674,10 +2116,10 @@ function selectDecorationRanges(docLength, body, annotations, outcomes, settings
 }
 
 // src/editor/livePreview.ts
-var setAnnotationDecorations = import_state.StateEffect.define({
+var setAnnotationDecorations = import_state2.StateEffect.define({
   map: (value, mapping) => value.map(mapping)
 });
-var annotationDecoField = import_state.StateField.define({
+var annotationDecoField = import_state2.StateField.define({
   create: () => import_view.Decoration.none,
   update(deco, tr) {
     let next = deco.map(tr.changes);
@@ -1757,6 +2199,7 @@ function buildEditorExtension(host) {
       update(update) {
         const view = update.view;
         if (isEmbeddedEditorView(view)) return;
+        if (!widgetRepaintNeeded(update)) return;
         view.requestMeasure({
           read: () => null,
           write: () => {
@@ -1775,18 +2218,15 @@ function buildEditorExtension(host) {
   );
   return [annotationDecoField, watcher, clickReveal, widgetPainter];
 }
+function widgetRepaintNeeded(update) {
+  if (update.docChanged || update.viewportChanged || update.geometryChanged) return true;
+  return update.transactions.some((tr) => tr.effects.some((e) => e.is(setAnnotationDecorations)));
+}
 function addsTable(mutation) {
   return Array.from(mutation.addedNodes).some(
     (node) => node.instanceOf(HTMLElement) && (node.tagName === "TABLE" || node.querySelector("table") !== null)
   );
 }
-var WIDGET_STYLE_PROPS = [
-  "--mdann-light-fg",
-  "--mdann-light-bg",
-  "--mdann-dark-fg",
-  "--mdann-dark-bg",
-  "font-size"
-];
 function collectWidgetElements(root, out) {
   for (const child of Array.from(root.children)) {
     const el = child;
@@ -1801,7 +2241,7 @@ function collectWidgetElements(root, out) {
 function unpaintWidget(el) {
   el.removeClass(WIDGET_HL_CLASS);
   el.removeAttribute("data-mdann-id");
-  for (const prop of WIDGET_STYLE_PROPS) el.style.removeProperty(prop);
+  for (const prop of HIGHLIGHT_STYLE_PROPS) el.style.removeProperty(prop);
   if (el.getAttribute("style") === "") el.removeAttribute("style");
 }
 function clearWidgetHighlights(view) {
@@ -1844,14 +2284,14 @@ function paintWidgetHighlights(view) {
       const colon = declaration.indexOf(":");
       if (colon === -1) continue;
       const prop = declaration.slice(0, colon).trim();
-      if (!WIDGET_STYLE_PROPS.includes(prop)) continue;
+      if (!HIGHLIGHT_STYLE_PROPS.includes(prop)) continue;
       el.style.setProperty(prop, declaration.slice(colon + 1).trim());
     }
   }
 }
 function editorViewPath(view) {
   var _a, _b, _c;
-  return (_c = (_b = (_a = view.state.field(import_obsidian.editorInfoField, false)) == null ? void 0 : _a.file) == null ? void 0 : _b.path) != null ? _c : null;
+  return (_c = (_b = (_a = view.state.field(import_obsidian2.editorInfoField, false)) == null ? void 0 : _a.file) == null ? void 0 : _b.path) != null ? _c : null;
 }
 var CommentMarkerWidget = class extends import_view.WidgetType {
   constructor(annotationId, classes, styleText, label, onClick) {
@@ -1871,7 +2311,7 @@ var CommentMarkerWidget = class extends import_view.WidgetType {
     span.className = this.classes;
     span.setAttribute("data-mdann-id", this.annotationId);
     if (this.styleText !== "") span.setAttribute("style", this.styleText);
-    (0, import_obsidian.setIcon)(span, "message-square");
+    (0, import_obsidian2.setIcon)(span, "message-square");
     if (this.label !== "") {
       const num = doc.createElement("span");
       num.className = "mdann-marker-num";
@@ -2121,6 +2561,7 @@ var ReadingGutter = class {
     const originX = scrollRect.left - scroller.scrollLeft;
     const originY = scrollRect.top - scroller.scrollTop;
     const items = [];
+    const shown = [];
     for (const [id, card] of this.cards.cards) {
       const anchor = sizer.querySelector(`[data-mdann-id="${CSS.escape(id)}"]`);
       const rect = anchor == null ? void 0 : anchor.getBoundingClientRect();
@@ -2128,13 +2569,11 @@ var ReadingGutter = class {
         items.push({ id, side: card.side, anchorY: null, height: 0 });
         continue;
       }
-      this.cards.autoSize(card);
-      items.push({
-        id,
-        side: card.side,
-        anchorY: rect.top - originY,
-        height: card.root.offsetHeight
-      });
+      shown.push({ id, card, top: rect.top });
+    }
+    this.cards.autoSizeAll(shown.map((s) => s.card));
+    for (const { id, card, top } of shown) {
+      items.push({ id, side: card.side, anchorY: top - originY, height: card.root.offsetHeight });
     }
     const style = (_a = this.doc.defaultView) == null ? void 0 : _a.getComputedStyle(sizer);
     const strip = (value) => {
@@ -2167,7 +2606,7 @@ var ReadingGutter = class {
 };
 
 // src/editor/readingView.ts
-var import_obsidian2 = require("obsidian");
+var import_obsidian3 = require("obsidian");
 var ATOM_SELECTOR = ".math, mjx-container";
 var MATH_DELIMITERS = /\$|\\\(|\\\[/;
 function collectTextSlices(root) {
@@ -2202,16 +2641,9 @@ function collectTextSlices(root) {
 function restoreAtom(el) {
   el.removeClass(WIDGET_HL_CLASS);
   el.removeAttribute("data-mdann-id");
-  for (const prop of ATOM_STYLE_PROPS) el.style.removeProperty(prop);
+  for (const prop of HIGHLIGHT_STYLE_PROPS) el.style.removeProperty(prop);
   if (el.getAttribute("style") === "") el.removeAttribute("style");
 }
-var ATOM_STYLE_PROPS = [
-  "--mdann-light-fg",
-  "--mdann-light-bg",
-  "--mdann-dark-fg",
-  "--mdann-dark-bg",
-  "font-size"
-];
 function unwrapHighlightSpan(span) {
   const parent = span.parentNode;
   if (!parent) return;
@@ -2232,7 +2664,7 @@ function sweepHighlightSpans(root) {
     restoreAtom(atom);
   }
 }
-var HighlightRenderChild = class extends import_obsidian2.MarkdownRenderChild {
+var HighlightRenderChild = class extends import_obsidian3.MarkdownRenderChild {
   constructor() {
     super(...arguments);
     this.spans = [];
@@ -2308,7 +2740,7 @@ var HighlightRenderChild = class extends import_obsidian2.MarkdownRenderChild {
     span.className = classes;
     span.setAttribute("data-mdann-id", annotationId);
     span.setCssProps(styleVars);
-    (0, import_obsidian2.setIcon)(span, "message-square");
+    (0, import_obsidian3.setIcon)(span, "message-square");
     if (label !== "") {
       const num = doc.createElement("span");
       num.className = "mdann-marker-num";
@@ -2553,997 +2985,11 @@ function paintLivePreviewTables(root, positionOf, host, path, state, generation)
   return changed;
 }
 
-// src/settingsTab.ts
-var import_obsidian3 = require("obsidian");
-
-// src/ui/toolbarHighlight.ts
-var SKIP_ITEM_TYPES = /* @__PURE__ */ new Set(["separator", "break", "spreader", "group"]);
-var HIGHLIGHT_CLASS2 = "mdann-toolbar-highlight";
-function getNoteToolbarPlugin(app) {
-  var _a, _b;
-  const registry = app.plugins;
-  if (!((_a = registry == null ? void 0 : registry.enabledPlugins) == null ? void 0 : _a.has("note-toolbar"))) return null;
-  const plugin = (_b = registry.plugins) == null ? void 0 : _b["note-toolbar"];
-  return plugin !== null && typeof plugin === "object" ? plugin : null;
-}
-function rawToolbars(app) {
-  var _a, _b;
-  const toolbars = (_b = (_a = getNoteToolbarPlugin(app)) == null ? void 0 : _a.settings) == null ? void 0 : _b.toolbars;
-  return Array.isArray(toolbars) ? toolbars : [];
-}
-function rawItems(toolbar) {
-  return Array.isArray(toolbar.items) ? toolbar.items : [];
-}
-function isNoteToolbarAvailable(app) {
-  return getNoteToolbarPlugin(app) !== null;
-}
-function listToolbars(app) {
-  return rawToolbars(app).filter((t) => typeof t.uuid === "string").map((t) => ({
-    uuid: t.uuid,
-    name: typeof t.name === "string" && t.name !== "" ? t.name : "(untitled toolbar)"
-  }));
-}
-function listHighlightableItems(app, toolbarUuid) {
-  const toolbar = rawToolbars(app).find((t) => t.uuid === toolbarUuid);
-  if (!toolbar) return [];
-  return rawItems(toolbar).filter((i) => typeof i.uuid === "string").filter((i) => {
-    var _a;
-    const type = (_a = i.linkAttr) == null ? void 0 : _a.type;
-    return typeof type === "string" && !SKIP_ITEM_TYPES.has(type);
-  }).filter(
-    (i) => typeof i.label === "string" && i.label !== "" || typeof i.icon === "string" && i.icon !== ""
-  ).map((i) => ({
-    uuid: i.uuid,
-    label: typeof i.label === "string" ? i.label : "",
-    tooltip: typeof i.tooltip === "string" ? i.tooltip : "",
-    icon: typeof i.icon === "string" ? i.icon : ""
-  }));
-}
-function itemDisplayName(item) {
-  return item.label || item.tooltip || item.icon || "(untitled item)";
-}
-var ToolbarHighlighter = class {
-  constructor(app, getTargets) {
-    this.app = app;
-    this.getTargets = getTargets;
-  }
-  // Re-applies every target for the current toggle states. Cheap and
-  // idempotent, so it is safe to call on any workspace event.
-  refresh() {
-    var _a;
-    this.clear();
-    const targets = this.getTargets().filter(
-      (t) => t.highlight.toolbarUuid !== "" && t.highlight.itemUuid !== ""
-    );
-    if (targets.length === 0) return;
-    const containers = this.toolbarContainers();
-    if (containers.length === 0) return;
-    for (const { highlight, active } of targets) {
-      const toolbar = rawToolbars(this.app).find((t) => t.uuid === highlight.toolbarUuid);
-      if (!toolbar) continue;
-      const index = rawItems(toolbar).findIndex((i) => i.uuid === highlight.itemUuid);
-      if (index === -1) continue;
-      for (const container of containers) {
-        if (container.id !== highlight.toolbarUuid) continue;
-        const target = (_a = container.querySelector(`li[data-index="${index}"]`)) == null ? void 0 : _a.firstElementChild;
-        if (!(target instanceof HTMLElement)) continue;
-        const dark = target.ownerDocument.body.classList.contains("theme-dark");
-        const bg = toolbarHighlightColor(highlight, active, dark);
-        if (bg === "") continue;
-        target.addClass(HIGHLIGHT_CLASS2);
-        target.style.setProperty("background-color", bg);
-      }
-    }
-  }
-  // Removes every colour this plugin applied, wherever it currently lives.
-  clear() {
-    for (const container of this.toolbarContainers()) {
-      for (const el of Array.from(
-        container.querySelectorAll(`.${HIGHLIGHT_CLASS2}`)
-      )) {
-        el.removeClass(HIGHLIGHT_CLASS2);
-        el.style.removeProperty("background-color");
-        el.style.removeProperty("color");
-      }
-    }
-  }
-  // Every rendered Note Toolbar container across the workspace. Walking the
-  // leaves rather than one document means popout windows are covered too.
-  toolbarContainers() {
-    const containers = [];
-    this.app.workspace.iterateAllLeaves((leaf) => {
-      containers.push(
-        ...Array.from(
-          leaf.view.containerEl.querySelectorAll(".cg-note-toolbar-container")
-        )
-      );
-    });
-    return containers;
-  }
-};
-
-// src/settingsTab.ts
-var SLIDER_SAVE_DEBOUNCE_MS = 250;
-function isValidHex2(v) {
-  return /^#[0-9a-fA-F]{6}$/.test(v);
-}
-function enabledColor2(opt) {
-  return opt.enabled && isValidHex2(opt.color) ? opt.color : "";
-}
-var MdAnnotationSettingTab = class extends import_obsidian3.PluginSettingTab {
-  constructor(app, plugin) {
-    super(app, plugin);
-    this.plugin = plugin;
-    this.pendingCategoryName = "";
-    this.activeTab = "general";
-    this.saveTimer = null;
-    // A redraw triggered by an in-tab control (renaming a category, picking a
-    // toolbar item, importing categories…) should leave the scroll position alone
-    // — display() rebuilds the whole pane from scratch, which would otherwise
-    // snap it back to the top every time. Only an explicit tab-bar click resets
-    // it, since that is a real navigation to different content.
-    this.resetScrollOnDisplay = false;
-  }
-  isDarkTheme() {
-    return this.containerEl.ownerDocument.body.classList.contains("theme-dark");
-  }
-  display() {
-    const { containerEl } = this;
-    const prevScroll = containerEl.scrollTop;
-    const resetScroll = this.resetScrollOnDisplay;
-    this.resetScrollOnDisplay = false;
-    containerEl.empty();
-    containerEl.addClass("mdann-settings");
-    containerEl.createDiv({
-      cls: "mdann-settings-version",
-      text: `MD Annotation v${this.plugin.manifest.version}`
-    });
-    const tabBar = containerEl.createDiv("mdann-tab-bar");
-    const tabs = [
-      { id: "general", label: "General" },
-      { id: "annotations", label: "Annotations" },
-      { id: "comments", label: "Comments" },
-      { id: "gutter", label: "Gutter" },
-      { id: "toolbar", label: "Note Toolbar" }
-    ];
-    for (const tab of tabs) {
-      const btn = tabBar.createEl("button", {
-        text: tab.label,
-        cls: "mdann-tab-btn" + (this.activeTab === tab.id ? " mdann-tab-btn-active" : "")
-      });
-      btn.addEventListener("click", () => {
-        this.activeTab = tab.id;
-        this.resetScrollOnDisplay = true;
-        this.display();
-      });
-    }
-    if (this.activeTab === "annotations") {
-      this.renderAnnotationsTab(containerEl);
-    } else if (this.activeTab === "comments") {
-      this.renderCommentsTab(containerEl);
-    } else if (this.activeTab === "gutter") {
-      this.renderGutterTab(containerEl);
-    } else if (this.activeTab === "toolbar") {
-      this.renderToolbarTab(containerEl);
-    } else {
-      this.renderGeneralTab(containerEl);
-    }
-    containerEl.scrollTop = resetScroll ? 0 : prevScroll;
-  }
-  async saveAndRefresh() {
-    await this.plugin.saveSettings();
-  }
-  // ── General tab ──────────────────────────────────────────────────────────
-  renderGeneralTab(containerEl) {
-    const infoPanel = containerEl.createDiv({ cls: "mdann-info-panel" });
-    const p1 = infoPanel.createEl("p");
-    p1.appendText("If you encounter errors or have questions, please submit an Issue on the ");
-    p1.createEl("a", {
-      text: "GitHub page",
-      href: "https://github.com/jsglazer/md-annotation",
-      attr: { target: "_blank", rel: "noopener" }
-    });
-    p1.appendText(".");
-    const p2 = infoPanel.createEl("p");
-    p2.appendText(
-      "Annotations and comments are queryable from dataviewjs / datacorejs via "
-    );
-    p2.createEl("code", { text: "app.plugins.plugins['md-annotation'].api" });
-    p2.appendText(".");
-    new import_obsidian3.Setting(containerEl).setName("Author").setDesc("Name recorded on every annotation and comment you create").addText(
-      (text) => text.setValue(this.plugin.settings.author).onChange(async (value) => {
-        this.plugin.settings.author = value.trim();
-        await this.plugin.saveSettings();
-      })
-    );
-    this.renderNavigationSection(containerEl);
-    this.renderNoteLayoutSection(containerEl);
-    this.renderOrphanSection(containerEl);
-    this.renderCategoryTransferSection(containerEl);
-  }
-  // ── Gutter tab ───────────────────────────────────────────────────────────
-  // Everything about the margin gutter in one place: what it shows, which
-  // margin each type uses, and how wide it is. The optional Note Toolbar
-  // items that light up with it live on their own tab.
-  renderGutterTab(containerEl) {
-    containerEl.createEl("p", {
-      text: "Notes can be shown as cards in the margin, level with the line they are anchored to, and edited in place \u2014 in Live Preview, Source mode and Reading view. A gutter is dropped automatically while a pane is too narrow to give up the space.",
-      cls: "setting-item-description"
-    });
-    new import_obsidian3.Setting(containerEl).setName("Annotation gutter").setHeading();
-    this.renderToggle(
-      containerEl,
-      "Show annotations in the gutter",
-      `Show each annotation's note as a card in the margin beside its line (also toggled by the "Show/hide annotations in the gutter" command)`,
-      () => this.plugin.settings.gutterAnnotationsEnabled,
-      (v) => {
-        this.plugin.settings.gutterAnnotationsEnabled = v;
-      }
-    );
-    this.renderGutterSide(
-      containerEl,
-      "Annotation gutter side",
-      "Which margin annotation cards sit in",
-      () => this.plugin.settings.gutterAnnotationsSide,
-      (v) => {
-        this.plugin.settings.gutterAnnotationsSide = v;
-      }
-    );
-    new import_obsidian3.Setting(containerEl).setName("Comment gutter").setHeading();
-    this.renderToggle(
-      containerEl,
-      "Show comments in the gutter",
-      'Show each comment as a card in the margin beside its marker (also toggled by the "Show/hide comments in the gutter" command)',
-      () => this.plugin.settings.gutterCommentsEnabled,
-      (v) => {
-        this.plugin.settings.gutterCommentsEnabled = v;
-      }
-    );
-    this.renderGutterSide(
-      containerEl,
-      "Comment gutter side",
-      "Which margin comment cards sit in",
-      () => this.plugin.settings.gutterCommentsSide,
-      (v) => {
-        this.plugin.settings.gutterCommentsSide = v;
-      }
-    );
-    new import_obsidian3.Setting(containerEl).setName("When to reserve the margin").setHeading();
-    this.renderToggle(
-      containerEl,
-      "Only on notes with annotations",
-      "Keep the margin for notes that actually have something to show in it, instead of every note. The text reflows when a note gains its first annotation or loses its last \u2014 the change is animated, and a margin already open stays open while an annotation is being re-anchored",
-      () => this.plugin.settings.gutterOnlyWhenAnnotated,
-      (v) => {
-        this.plugin.settings.gutterOnlyWhenAnnotated = v;
-      }
-    );
-    new import_obsidian3.Setting(containerEl).setName("Size").setHeading();
-    new import_obsidian3.Setting(containerEl).setName("Gutter width").setDesc("Room each gutter takes from the note, in pixels").addSlider(
-      (slider) => slider.setLimits(GUTTER_MIN_WIDTH, GUTTER_MAX_WIDTH, 10).setValue(clampGutterWidth(this.plugin.settings.gutterWidth)).setDynamicTooltip().onChange((value) => {
-        this.plugin.settings.gutterWidth = clampGutterWidth(value);
-        this.saveDebounced();
-      })
-    );
-    this.renderGutterFontSize(
-      containerEl,
-      "Annotation card font size",
-      () => this.plugin.settings.gutterAnnotationsFontSize,
-      (v) => {
-        this.plugin.settings.gutterAnnotationsFontSize = v;
-      }
-    );
-    this.renderGutterFontSize(
-      containerEl,
-      "Comment card font size",
-      () => this.plugin.settings.gutterCommentsFontSize,
-      (v) => {
-        this.plugin.settings.gutterCommentsFontSize = v;
-      }
-    );
-  }
-  // ── Note Toolbar tab ─────────────────────────────────────────────────────
-  // Note Toolbar has no API for third-party styling, so the tab simply says
-  // so when the plugin is not installed — there is nothing to point at.
-  renderToolbarTab(containerEl) {
-    new import_obsidian3.Setting(containerEl).setName("Note Toolbar buttons").setHeading();
-    if (!isNoteToolbarAvailable(this.app)) {
-      containerEl.createEl("p", {
-        text: "Install and enable the Note Toolbar plugin to have one of its buttons change colour while the toggle it runs is on.",
-        cls: "setting-item-description"
-      });
-      return;
-    }
-    containerEl.createEl("p", {
-      text: `Pick the toolbar button that runs each toggle command below and it will take the On colour while that toggle is on, so the toolbar reads as pressed, and the Off colour while it is off. Either colour left unticked leaves the button to Note Toolbar for that state \u2014 Off is unticked by default, so only "on" stands out. Backgrounds only: the icon and label colour stay Note Toolbar's.`,
-      cls: "setting-item-description"
-    });
-    this.renderToolbarItemPicker(
-      containerEl,
-      "Annotations button",
-      this.plugin.settings.gutterAnnotationsToolbar
-    );
-    this.renderToolbarItemPicker(
-      containerEl,
-      "Comments button",
-      this.plugin.settings.gutterCommentsToolbar
-    );
-    this.renderToolbarItemPicker(
-      containerEl,
-      "Text click jumps to sidebar button",
-      this.plugin.settings.textClickJumpToolbar
-    );
-    this.renderToolbarHighlightGrid(containerEl);
-  }
-  // Toolbar + item dropdowns for one of the two buttons. Changing the toolbar
-  // clears the item, since item uuids belong to a single toolbar.
-  renderToolbarItemPicker(containerEl, name, highlight) {
-    new import_obsidian3.Setting(containerEl).setName(name).setDesc("Toolbar, then the button within it").addDropdown((dropdown) => {
-      dropdown.addOption("", "None");
-      for (const toolbar of listToolbars(this.app)) {
-        dropdown.addOption(toolbar.uuid, toolbar.name);
-      }
-      dropdown.setValue(highlight.toolbarUuid).onChange(async (value) => {
-        highlight.toolbarUuid = value;
-        highlight.itemUuid = "";
-        await this.saveAndRefresh();
-        this.display();
-      });
-    }).addDropdown((dropdown) => {
-      const items = highlight.toolbarUuid ? listHighlightableItems(this.app, highlight.toolbarUuid) : [];
-      dropdown.addOption("", items.length === 0 ? "No buttons" : "None");
-      for (const item of items) dropdown.addOption(item.uuid, itemDisplayName(item));
-      dropdown.setDisabled(items.length === 0);
-      dropdown.setValue(highlight.itemUuid).onChange(async (value) => {
-        highlight.itemUuid = value;
-        await this.saveAndRefresh();
-      });
-    });
-  }
-  // The three colour rows, laid out like the category grid so light/dark per
-  // button reads the same way here as everywhere else in these settings. The
-  // per-theme pair is On/Off rather than Fr/Bg: a toolbar button only ever
-  // takes a background from this plugin.
-  renderToolbarHighlightGrid(containerEl) {
-    const wrap = containerEl.createDiv("mdann-grid-wrap");
-    const table = wrap.createEl("table", { cls: "mdann-grid-table" });
-    const thead = table.createEl("thead");
-    const r1 = thead.createEl("tr");
-    r1.createEl("th", { text: "Button", attr: { rowspan: "2" }, cls: "mdann-grid-name-h" });
-    r1.createEl("th", { text: "Light", attr: { colspan: "2" }, cls: "mdann-grid-sep" });
-    r1.createEl("th", { text: "Dark", attr: { colspan: "2" }, cls: "mdann-grid-sep" });
-    r1.createEl("th", { text: "Example", attr: { rowspan: "2" }, cls: "mdann-grid-sep" });
-    const r2 = thead.createEl("tr");
-    for (let i = 0; i < 4; i++) {
-      r2.createEl("th", {
-        text: i % 2 === 0 ? "On" : "Off",
-        cls: i % 2 === 0 ? "mdann-grid-sep" : ""
-      });
-    }
-    const tbody = table.createEl("tbody");
-    this.renderToolbarHighlightRow(tbody, "Annotations", this.plugin.settings.gutterAnnotationsToolbar);
-    this.renderToolbarHighlightRow(tbody, "Comments", this.plugin.settings.gutterCommentsToolbar);
-    this.renderToolbarHighlightRow(tbody, "Text click", this.plugin.settings.textClickJumpToolbar);
-  }
-  renderToolbarHighlightRow(tbody, label, highlight) {
-    const tr = tbody.createEl("tr");
-    tr.createEl("td", { text: label, cls: "mdann-grid-name" });
-    let exampleTd = null;
-    const refreshExample = () => {
-      if (!exampleTd) return;
-      exampleTd.empty();
-      const theme = this.isDarkTheme() ? "dark" : "light";
-      this.appendExampleSpan(exampleTd, "On", "", enabledColor2(highlight.on[theme]), "");
-      exampleTd.appendText(" ");
-      this.appendExampleSpan(exampleTd, "Off", "", enabledColor2(highlight.off[theme]), "");
-    };
-    for (const theme of ["light", "dark"]) {
-      for (const state of ["on", "off"]) {
-        const td = tr.createEl("td", { cls: state === "on" ? "mdann-grid-sep" : "" });
-        this.renderColorCell(td, highlight[state][theme], refreshExample);
-      }
-    }
-    exampleTd = tr.createEl("td", { cls: "mdann-grid-example mdann-grid-sep" });
-    refreshExample();
-  }
-  saveDebounced() {
-    if (this.saveTimer !== null) window.clearTimeout(this.saveTimer);
-    this.saveTimer = window.setTimeout(() => {
-      this.saveTimer = null;
-      void this.saveAndRefresh();
-    }, SLIDER_SAVE_DEBOUNCE_MS);
-  }
-  // Left/right chooser for one annotation type's gutter cards.
-  renderGutterSide(containerEl, name, desc, getValue, setValue) {
-    new import_obsidian3.Setting(containerEl).setName(name).setDesc(desc).addDropdown(
-      (dropdown) => dropdown.addOption("left", "Left").addOption("right", "Right").setValue(getValue()).onChange(async (value) => {
-        setValue(value === "left" ? "left" : "right");
-        await this.saveAndRefresh();
-      })
-    );
-  }
-  // Font size for one type's gutter cards. Separate from a category's own Size
-  // column (Annotations/Comments tabs) — that one styles the in-text highlight
-  // and the sidebar quote chip; this one styles only the gutter card, on
-  // either editor or Reading-view gutters. Same free-text validation as the
-  // per-category field: a plain CSS length or bare keyword, reverting on blur
-  // otherwise.
-  renderGutterFontSize(containerEl, name, getValue, setValue) {
-    new import_obsidian3.Setting(containerEl).setName(name).setDesc("Example: 13px. Leave blank to use the default. Does not affect the sidebar.").addText((text) => {
-      text.setPlaceholder("\u2014").setValue(getValue());
-      text.inputEl.addEventListener("change", () => {
-        const value = text.getValue().trim();
-        if (value !== "" && !isValidFontSize(value)) {
-          new import_obsidian3.Notice(`"${value}" is not a valid font size`);
-          text.setValue(getValue());
-          return;
-        }
-        setValue(value);
-        text.setValue(value);
-        void this.saveAndRefresh();
-      });
-    });
-  }
-  // The three text ⇄ sidebar navigation behaviours, each independently
-  // switchable. All default on.
-  renderNavigationSection(containerEl) {
-    new import_obsidian3.Setting(containerEl).setName("Navigation").setHeading();
-    this.renderToggle(
-      containerEl,
-      "Sync text and sidebar",
-      'Moving the cursor in the note scrolls the sidebar to the nearest entry (also toggled by the "Sync text and sidebar" command)',
-      () => this.plugin.settings.syncTextAndSidebar,
-      (v) => {
-        this.plugin.settings.syncTextAndSidebar = v;
-      }
-    );
-    this.renderToggle(
-      containerEl,
-      "Sidebar click jumps to text",
-      "Clicking an annotation or comment entry in the sidebar selects and scrolls to that text in the note",
-      () => this.plugin.settings.sidebarClickJumpsToText,
-      (v) => {
-        this.plugin.settings.sidebarClickJumpsToText = v;
-      }
-    );
-    this.renderToggle(
-      containerEl,
-      "Text click jumps to sidebar",
-      'Clicking annotated text or a comment marker opens the sidebar, scrolls to that entry and puts the cursor in its comment box (also toggled by the "Text click jumps to sidebar" command). Turn off if clicking into an annotation to select or copy text keeps distractingly popping the sidebar open.',
-      () => this.plugin.settings.textClickJumpsToSidebar,
-      (v) => {
-        this.plugin.settings.textClickJumpsToSidebar = v;
-      }
-    );
-  }
-  // What the note itself looks like around the annotation data: whether the
-  // storage block at the foot of the file is visible at all, and whether the
-  // end of the body text is marked with a rule.
-  renderNoteLayoutSection(containerEl) {
-    new import_obsidian3.Setting(containerEl).setName("Note layout").setHeading();
-    this.renderToggle(
-      containerEl,
-      "Hide the annotation block",
-      'Collapse the %%md-annotation block at the foot of the note in Live Preview and Source mode, so its JSON stops competing with your text (also toggled by the "Show/hide the annotation block" command). Reading view never shows it. The block is only hidden from view \u2014 it is still there, and still written to.',
-      () => this.plugin.settings.hideAnnotationBlock,
-      (v) => {
-        this.plugin.settings.hideAnnotationBlock = v;
-      }
-    );
-    this.renderToggle(
-      containerEl,
-      "Show a line at the end of the text",
-      'Draw a rule under the last line of body text, so the note has a visible bottom edge once the annotation block is hidden (also toggled by the "Show/hide the end-of-text line" command)',
-      () => this.plugin.settings.bodyEndLineEnabled,
-      (v) => {
-        this.plugin.settings.bodyEndLineEnabled = v;
-      }
-    );
-    containerEl.createEl("p", {
-      text: "Colour of that rule, per theme. Uncheck a theme to fall back to whatever divider colour the theme itself uses.",
-      cls: "setting-item-description"
-    });
-    this.renderEndLineColors(containerEl);
-  }
-  // The rule's two colours, laid out like the other colour grids (checkbox,
-  // swatch, hex) but with one column per theme — a line has no Fr/Bg pair.
-  renderEndLineColors(containerEl) {
-    const wrap = containerEl.createDiv("mdann-grid-wrap");
-    const table = wrap.createEl("table", { cls: "mdann-grid-table" });
-    const thead = table.createEl("thead");
-    const hr = thead.createEl("tr");
-    hr.createEl("th", { text: "Light" });
-    hr.createEl("th", { text: "Dark", cls: "mdann-grid-sep" });
-    const tr = table.createEl("tbody").createEl("tr");
-    for (const theme of ["light", "dark"]) {
-      const td = tr.createEl("td", { cls: theme === "dark" ? "mdann-grid-sep" : "" });
-      this.renderColorCell(td, this.plugin.settings.bodyEndLineColor[theme], () => void 0);
-    }
-  }
-  // An annotation whose text was edited beyond recognition is orphaned rather
-  // than guessed at. The sidebar's "Fix orphans" button searches again at a
-  // lower bar; this makes that pass automatic.
-  renderOrphanSection(containerEl) {
-    new import_obsidian3.Setting(containerEl).setName("Orphaned annotations").setHeading();
-    containerEl.createEl("p", {
-      text: 'An annotation is orphaned when the text it was anchored to has changed too much to be recognised, or when two places in the note are equally good matches. Orphans are listed in their own section of the sidebar, where "Fix orphans" searches the note again at a lower confidence bar and re-anchors whatever it can place unambiguously. Anything still in doubt is left alone for you to re-anchor by hand.',
-      cls: "setting-item-description"
-    });
-    this.renderToggle(
-      containerEl,
-      "Fix orphans automatically",
-      "Run the same pass whenever a note is read, instead of waiting for the button. Off by default: a repair at the lower bar can move a highlight without you seeing it happen",
-      () => this.plugin.settings.autoRepairOrphans,
-      (v) => {
-        this.plugin.settings.autoRepairOrphans = v;
-      }
-    );
-    this.renderToggle(
-      containerEl,
-      "Tell me when an annotation orphans",
-      "Show a notice naming the annotation whose text has gone, with a button that deletes it on the spot. Ignoring the notice keeps the annotation \u2014 it is only ever removed by pressing that button, or from the sidebar",
-      () => this.plugin.settings.promptOnNewOrphan,
-      (v) => {
-        this.plugin.settings.promptOnNewOrphan = v;
-      }
-    );
-  }
-  // Categories are stored in this vault's own data.json. Obsidian Sync
-  // replicates a vault to itself on other devices — it never bridges two
-  // different vaults — so moving categories between vaults is an explicit
-  // copy/paste.
-  renderCategoryTransferSection(containerEl) {
-    new import_obsidian3.Setting(containerEl).setName("Share categories between vaults").setHeading();
-    containerEl.createEl("p", {
-      text: "Categories live in this vault only. Obsidian Sync copies a vault to your other devices, not to your other vaults, so categories added in one vault never appear in another. Export them here and import the result in the other vault.",
-      cls: "setting-item-description"
-    });
-    new import_obsidian3.Setting(containerEl).setName("Export categories").setDesc("Copy every category (and the comment style) to the clipboard as JSON").addButton(
-      (btn) => btn.setButtonText("Copy to clipboard").onClick(() => {
-        const json = exportCategories(this.plugin.settings);
-        void navigator.clipboard.writeText(json).then(
-          () => {
-            const count = Object.keys(this.plugin.settings.categoryStyles).length;
-            new import_obsidian3.Notice(`Copied ${count} category${count === 1 ? "" : "ies"} to the clipboard`);
-          },
-          () => new import_obsidian3.Notice("Could not write to the clipboard")
-        );
-      })
-    );
-    new import_obsidian3.Setting(containerEl).setName("Import categories").setDesc("Paste an exported payload to add its categories to this vault").addButton(
-      (btn) => btn.setButtonText("Paste and import").setCta().onClick(() => {
-        new ImportCategoriesModal(this.app, (text, mode) => this.importCategories(text, mode)).open();
-      })
-    );
-  }
-  // Returns an outcome message for the modal; null means the import ran and
-  // the modal can close.
-  importCategories(text, mode) {
-    const parsed = parseCategoriesImport(text);
-    if (!parsed) return "That does not look like an exported category payload.";
-    const result = mergeCategories(this.plugin.settings.categoryStyles, parsed.categoryStyles, mode);
-    this.plugin.settings.categoryStyles = result.categoryStyles;
-    if (parsed.commentStyle) this.plugin.settings.commentStyle = parsed.commentStyle;
-    void this.saveAndRefresh().then(() => this.display());
-    const added = result.added.length;
-    const skipped = result.skipped.length;
-    new import_obsidian3.Notice(
-      mode === "replace" ? `Replaced categories with ${added} imported categor${added === 1 ? "y" : "ies"}` : `Imported ${added} categor${added === 1 ? "y" : "ies"}` + (skipped > 0 ? `, kept ${skipped} already here` : "")
-    );
-    return null;
-  }
-  // ── Annotations tab ──────────────────────────────────────────────────────
-  renderAnnotationsTab(containerEl) {
-    new import_obsidian3.Setting(containerEl).setName("Annotation Visibility").setHeading();
-    this.renderToggle(
-      containerEl,
-      "Annotation colors",
-      'Apply category colors to annotated text (also toggled by the "Show/hide annotation colors" command)',
-      () => this.plugin.settings.annotationFormattingEnabled,
-      (v) => {
-        this.plugin.settings.annotationFormattingEnabled = v;
-      }
-    );
-    containerEl.createEl("p", {
-      // eslint-disable-next-line obsidianmd/ui/sentence-case -- 'Gutter' names a tab in this settings pane
-      text: "Margin cards for annotations live on the Gutter tab.",
-      cls: "setting-item-description"
-    });
-    new import_obsidian3.Setting(containerEl).setName("Annotation Categories").setHeading();
-    containerEl.createEl("p", {
-      text: "Per-category colors for annotations. Fr = text color, Bg = background. Each checkbox controls whether that color is applied. Uncheck Use to disable a row without deleting it. Renaming a category also updates every note that references the old name.",
-      cls: "setting-item-description"
-    });
-    this.renderCategoryGrid(containerEl);
-    new import_obsidian3.Setting(containerEl).setName("Add category").setDesc("Name shown in the category picker and stored on each annotation").addText(
-      (text) => text.setPlaceholder("Key").onChange((v) => {
-        this.pendingCategoryName = v.trim();
-      })
-    ).addButton(
-      (btn) => btn.setButtonText("Add").setCta().onClick(async () => {
-        const name = this.pendingCategoryName;
-        if (!name || isUnsafeKey(name) || this.plugin.settings.categoryStyles[name]) return;
-        this.plugin.settings.categoryStyles[name] = makeCategoryStyle();
-        await this.saveAndRefresh();
-        this.display();
-      })
-    );
-  }
-  renderCategoryGrid(containerEl) {
-    const names = Object.keys(this.plugin.settings.categoryStyles).sort();
-    if (names.length === 0) {
-      containerEl.createEl("p", {
-        text: "No categories configured yet \u2014 add one below.",
-        cls: "setting-item-description"
-      });
-      return;
-    }
-    const wrap = containerEl.createDiv("mdann-grid-wrap");
-    const table = wrap.createEl("table", { cls: "mdann-grid-table" });
-    const thead = table.createEl("thead");
-    const r1 = thead.createEl("tr");
-    r1.createEl("th", { text: "Use", attr: { rowspan: "2" } });
-    r1.createEl("th", { text: "Name", attr: { rowspan: "2" }, cls: "mdann-grid-name-h" });
-    r1.createEl("th", { text: "Light", attr: { colspan: "2" }, cls: "mdann-grid-sep" });
-    r1.createEl("th", { text: "Dark", attr: { colspan: "2" }, cls: "mdann-grid-sep" });
-    r1.createEl("th", { text: "Size", attr: { rowspan: "2" }, cls: "mdann-grid-sep" });
-    r1.createEl("th", { text: "Example", attr: { rowspan: "2" } });
-    r1.createEl("th", { text: "", attr: { rowspan: "2" } });
-    const r2 = thead.createEl("tr");
-    for (let i = 0; i < 4; i++) {
-      r2.createEl("th", {
-        text: i % 2 === 0 ? "Fr" : "Bg",
-        cls: i % 2 === 0 ? "mdann-grid-sep" : ""
-      });
-    }
-    const tbody = table.createEl("tbody");
-    for (const name of names) this.renderCategoryRow(tbody, name);
-  }
-  renderCategoryRow(tbody, name) {
-    const style = this.plugin.settings.categoryStyles[name];
-    if (!style) return;
-    const tr = tbody.createEl("tr");
-    tr.toggleClass("mdann-grid-row-unused", !style.use);
-    const useTd = tr.createEl("td");
-    const useCheck = useTd.createEl("input", {
-      attr: { type: "checkbox" },
-      cls: "mdann-grid-check"
-    });
-    useCheck.checked = style.use;
-    useCheck.addEventListener("change", () => {
-      style.use = useCheck.checked;
-      tr.toggleClass("mdann-grid-row-unused", !style.use);
-      void this.saveAndRefresh();
-    });
-    this.renderCategoryNameCell(tr, name);
-    let exampleTd = null;
-    const refreshExample = () => {
-      if (exampleTd) this.renderCategoryExample(exampleTd, name);
-    };
-    for (const theme of ["light", "dark"]) {
-      for (const field of ["fr", "bg"]) {
-        const td = tr.createEl("td", { cls: field === "fr" ? "mdann-grid-sep" : "" });
-        this.renderColorCell(td, style[theme][field], refreshExample);
-      }
-    }
-    const sizeTd = tr.createEl("td", { cls: "mdann-grid-sep" });
-    const sizeInput = sizeTd.createEl("input", {
-      cls: "mdann-grid-size-input",
-      attr: { type: "text", placeholder: "\u2014" }
-    });
-    sizeInput.value = style.fontSize;
-    sizeInput.addEventListener("change", () => {
-      style.fontSize = sizeInput.value.trim();
-      void this.saveAndRefresh();
-      refreshExample();
-    });
-    exampleTd = tr.createEl("td", { cls: "mdann-grid-example" });
-    refreshExample();
-    const delTd = tr.createEl("td");
-    const delBtn = delTd.createEl("button", { text: "Del", cls: "mdann-grid-del" });
-    delBtn.addEventListener("click", () => {
-      if (Object.keys(this.plugin.settings.categoryStyles).length <= 1) {
-        new import_obsidian3.Notice("At least one category must remain");
-        return;
-      }
-      new ConfirmModal(this.app, `Delete the category "${name}"? This cannot be undone.`, () => {
-        delete this.plugin.settings.categoryStyles[name];
-        void this.saveAndRefresh().then(() => this.display());
-      }).open();
-    });
-  }
-  // Editable name cell: renaming a category moves its style to the new key AND
-  // rewrites the stored name in every annotated note (plugin.renameCategory).
-  // Validates against blanks, prototype-unsafe keys, and existing names; on
-  // a bad name the input reverts to the original and a Notice explains why.
-  renderCategoryNameCell(tr, name) {
-    const td = tr.createEl("td", { cls: "mdann-grid-name" });
-    const input = td.createEl("input", {
-      cls: "mdann-grid-name-input",
-      attr: { type: "text", spellcheck: "false" }
-    });
-    input.value = name;
-    const commit = () => {
-      const next = input.value.trim();
-      if (next === name) {
-        input.value = name;
-        return;
-      }
-      const styles = this.plugin.settings.categoryStyles;
-      if (!next || isUnsafeKey(next) || styles[next]) {
-        new import_obsidian3.Notice(
-          !next ? "Category name cannot be empty" : styles[next] ? `Category "${next}" already exists` : `"${next}" is not a valid category name`
-        );
-        input.value = name;
-        return;
-      }
-      void this.plugin.renameCategory(name, next).then((ok) => {
-        if (!ok) input.value = name;
-        this.display();
-      });
-    };
-    input.addEventListener("change", commit);
-    input.addEventListener("keydown", (e) => {
-      if (e.key === "Enter") {
-        e.preventDefault();
-        input.blur();
-      } else if (e.key === "Escape") {
-        input.value = name;
-        input.blur();
-      }
-    });
-  }
-  renderCategoryExample(td, name) {
-    td.empty();
-    const style = this.plugin.settings.categoryStyles[name];
-    if (!style) return;
-    const theme = this.isDarkTheme() ? "dark" : "light";
-    this.appendExampleSpan(
-      td,
-      "Sample text",
-      enabledColor2(style[theme].fr),
-      enabledColor2(style[theme].bg),
-      isValidFontSize(style.fontSize) ? style.fontSize.trim() : ""
-    );
-  }
-  appendExampleSpan(td, text, color, backgroundColor, fontSize) {
-    const span = td.createEl("span", { text });
-    span.setCssStyles({ color, backgroundColor, fontSize });
-  }
-  // One cell bound to a ColorOption: a checkbox, a swatch (native picker), and
-  // an editable hex field. The hex field is the primary way to read/set the
-  // color — type or paste #rrggbb (the # is optional) and the swatch follows.
-  // Setting a color by either control auto-enables the checkbox; the checkbox
-  // alone toggles whether the stored color is applied.
-  renderColorCell(td, opt, onChanged) {
-    const wrap = td.createDiv("mdann-grid-cell");
-    const check = wrap.createEl("input", { attr: { type: "checkbox" }, cls: "mdann-grid-check" });
-    check.checked = opt.enabled;
-    const picker = wrap.createEl("input", { attr: { type: "color" }, cls: "mdann-grid-color" });
-    picker.value = isValidHex2(opt.color) ? opt.color : "#888888";
-    const hex = wrap.createEl("input", {
-      cls: "mdann-grid-hex",
-      // eslint-disable-next-line obsidianmd/ui/sentence-case -- '#hex' is a hex-notation placeholder, not prose
-      attr: { type: "text", maxlength: "7", placeholder: "#hex", spellcheck: "false" }
-    });
-    hex.value = isValidHex2(opt.color) ? opt.color : "";
-    const autoEnable = () => {
-      if (!opt.enabled) {
-        opt.enabled = true;
-        check.checked = true;
-      }
-    };
-    check.addEventListener("change", () => {
-      opt.enabled = check.checked;
-      if (opt.enabled && !isValidHex2(opt.color)) {
-        opt.color = picker.value;
-        hex.value = picker.value;
-      }
-      void this.saveAndRefresh();
-      onChanged();
-    });
-    picker.addEventListener("input", () => {
-      opt.color = picker.value;
-      hex.value = picker.value;
-      autoEnable();
-      onChanged();
-    });
-    picker.addEventListener("change", () => {
-      opt.color = picker.value;
-      hex.value = picker.value;
-      void this.saveAndRefresh();
-      onChanged();
-    });
-    hex.addEventListener("input", () => {
-      const norm = normalizeHex(hex.value);
-      if (!norm) return;
-      opt.color = norm;
-      picker.value = norm;
-      autoEnable();
-      onChanged();
-    });
-    hex.addEventListener("change", () => {
-      const norm = normalizeHex(hex.value);
-      if (norm) {
-        hex.value = norm;
-        opt.color = norm;
-        picker.value = norm;
-        autoEnable();
-        void this.saveAndRefresh();
-        onChanged();
-      } else {
-        hex.value = isValidHex2(opt.color) ? opt.color : "";
-      }
-    });
-  }
-  // ── Comments tab ─────────────────────────────────────────────────────────
-  renderCommentsTab(containerEl) {
-    new import_obsidian3.Setting(containerEl).setName("Comment visibility").setHeading();
-    this.renderToggle(
-      containerEl,
-      "Hide comment markers",
-      "Hide comment markers entirely in Live Preview and Reading view",
-      () => this.plugin.settings.commentsHiddenEnabled,
-      (v) => {
-        this.plugin.settings.commentsHiddenEnabled = v;
-      }
-    );
-    this.renderToggle(
-      containerEl,
-      "Comment colors",
-      'Apply the comment colors to markers (also toggled by the "Show/hide comment colors" command)',
-      () => this.plugin.settings.commentsFormattingEnabled,
-      (v) => {
-        this.plugin.settings.commentsFormattingEnabled = v;
-      }
-    );
-    containerEl.createEl("p", {
-      // eslint-disable-next-line obsidianmd/ui/sentence-case -- 'Gutter' names a tab in this settings pane
-      text: "Margin cards for comments live on the Gutter tab.",
-      cls: "setting-item-description"
-    });
-    new import_obsidian3.Setting(containerEl).setName("Comment category").setHeading();
-    containerEl.createEl("p", {
-      text: "Colors for comment markers (comments are added with no text selected and render as a small icon at the insertion point). Fr = icon color, Bg = background.",
-      cls: "setting-item-description"
-    });
-    this.renderCommentGrid(containerEl, this.plugin.settings.commentStyle);
-  }
-  renderCommentGrid(containerEl, style) {
-    const wrap = containerEl.createDiv("mdann-grid-wrap");
-    const table = wrap.createEl("table", { cls: "mdann-grid-table" });
-    const thead = table.createEl("thead");
-    const r1 = thead.createEl("tr");
-    r1.createEl("th", { text: "Light", attr: { colspan: "2" } });
-    r1.createEl("th", { text: "Dark", attr: { colspan: "2" }, cls: "mdann-grid-sep" });
-    r1.createEl("th", { text: "Example", attr: { rowspan: "2" }, cls: "mdann-grid-sep" });
-    const r2 = thead.createEl("tr");
-    for (let i = 0; i < 4; i++) {
-      r2.createEl("th", {
-        text: i % 2 === 0 ? "Fr" : "Bg",
-        cls: i > 0 && i % 2 === 0 ? "mdann-grid-sep" : ""
-      });
-    }
-    const tbody = table.createEl("tbody");
-    const tr = tbody.createEl("tr");
-    let exampleTd = null;
-    const refreshExample = () => {
-      if (!exampleTd) return;
-      exampleTd.empty();
-      const theme = this.isDarkTheme() ? "dark" : "light";
-      const part = style[theme];
-      this.appendExampleSpan(exampleTd, "\u{1F4AC} comment", enabledColor2(part.fr), enabledColor2(part.bg), "");
-    };
-    for (const theme of ["light", "dark"]) {
-      for (const field of ["fr", "bg"]) {
-        const td = tr.createEl("td", {
-          cls: theme === "dark" && field === "fr" ? "mdann-grid-sep" : ""
-        });
-        this.renderColorCell(td, style[theme][field], refreshExample);
-      }
-    }
-    exampleTd = tr.createEl("td", { cls: "mdann-grid-example mdann-grid-sep" });
-    refreshExample();
-  }
-  // ── Shared small controls ────────────────────────────────────────────────
-  renderToggle(containerEl, name, desc, getValue, setValue) {
-    new import_obsidian3.Setting(containerEl).setName(name).setDesc(desc).addToggle(
-      (toggle) => toggle.setValue(getValue()).onChange(async (v) => {
-        setValue(v);
-        await this.saveAndRefresh();
-      })
-    );
-  }
-};
-var ImportCategoriesModal = class extends import_obsidian3.Modal {
-  constructor(app, onImport) {
-    super(app);
-    this.onImport = onImport;
-  }
-  onOpen() {
-    this.contentEl.createEl("h3", { text: "Import categories" });
-    this.contentEl.createEl("p", {
-      text: "Paste the JSON copied by the export button in the other vault.",
-      cls: "setting-item-description"
-    });
-    const input = this.contentEl.createEl("textarea", {
-      cls: "mdann-import-input",
-      attr: { rows: "10", placeholder: '{ "version": 1, "categoryStyles": { \u2026 } }', spellcheck: "false" }
-    });
-    const error = this.contentEl.createEl("p", { cls: "mdann-import-error" });
-    const run = (mode) => {
-      const message = this.onImport(input.value, mode);
-      if (message === null) {
-        this.close();
-        return;
-      }
-      error.setText(message);
-    };
-    const buttonRow = this.contentEl.createDiv("mdann-confirm-buttons");
-    const cancelBtn = buttonRow.createEl("button", { text: "Cancel" });
-    cancelBtn.addEventListener("click", () => this.close());
-    const replaceBtn = buttonRow.createEl("button", { text: "Replace all", cls: "mod-warning" });
-    replaceBtn.addEventListener("click", () => {
-      new ConfirmModal(
-        this.app,
-        "Replace every category in this vault with the imported ones? Annotations using a category that is not in the payload will fall back to the first enabled category until you reassign them.",
-        () => run("replace"),
-        "Replace all"
-      ).open();
-    });
-    const mergeBtn = buttonRow.createEl("button", { text: "Merge", cls: "mod-cta" });
-    mergeBtn.addEventListener("click", () => run("merge"));
-    input.focus();
-  }
-  onClose() {
-    this.contentEl.empty();
-  }
-};
-var ConfirmModal = class extends import_obsidian3.Modal {
-  constructor(app, message, onConfirm, confirmText = "Delete") {
-    super(app);
-    this.message = message;
-    this.onConfirm = onConfirm;
-    this.confirmText = confirmText;
-  }
-  onOpen() {
-    this.contentEl.createEl("p", { text: this.message });
-    const buttonRow = this.contentEl.createDiv("mdann-confirm-buttons");
-    const cancelBtn = buttonRow.createEl("button", { text: "Cancel" });
-    cancelBtn.addEventListener("click", () => this.close());
-    const confirmBtn = buttonRow.createEl("button", { text: this.confirmText, cls: "mod-warning" });
-    confirmBtn.addEventListener("click", () => {
-      this.onConfirm();
-      this.close();
-    });
-  }
-  onClose() {
-    this.contentEl.empty();
-  }
-};
-
-// src/ui/categorySuggest.ts
-var import_obsidian4 = require("obsidian");
-var CategorySuggestModal = class extends import_obsidian4.FuzzySuggestModal {
-  constructor(app, names, onChoose) {
-    super(app);
-    this.names = names;
-    this.onChoose = onChoose;
-    this.setPlaceholder("Choose a category");
-  }
-  getItems() {
-    return this.names;
-  }
-  getItemText(name) {
-    return name;
-  }
-  onChooseItem(name) {
-    this.onChoose(name);
-  }
-};
+// src/navigation.ts
+var import_obsidian5 = require("obsidian");
 
 // src/ui/sidebar.ts
-var import_obsidian5 = require("obsidian");
+var import_obsidian4 = require("obsidian");
 var SIDEBAR_VIEW_TYPE = "md-annotation-sidebar";
 var FLASH_MS = 1200;
 var COMMENT_FILTER = "c:";
@@ -3553,7 +2999,7 @@ function filterValue(annotation) {
 function filterLabel(annotation) {
   return annotation.category === "" ? "Comment" : annotation.category;
 }
-var AnnotationSidebarView = class extends import_obsidian5.ItemView {
+var AnnotationSidebarView = class extends import_obsidian4.ItemView {
   constructor(leaf, plugin) {
     super(leaf);
     this.plugin = plugin;
@@ -3570,6 +3016,10 @@ var AnnotationSidebarView = class extends import_obsidian5.ItemView {
     // Toolbar state, kept across re-renders (the panel rebuilds on every change).
     this.searchQuery = "";
     this.categoryFilter = "";
+    // Fingerprint of everything the last full render drew from. A state
+    // change that leaves it unchanged (the usual case: a typing pause that
+    // re-resolved the note to the same places) skips the DOM rebuild.
+    this.renderedKey = null;
   }
   getViewType() {
     return SIDEBAR_VIEW_TYPE;
@@ -3582,6 +3032,7 @@ var AnnotationSidebarView = class extends import_obsidian5.ItemView {
   }
   onOpen() {
     this.freshOpen = true;
+    this.renderedKey = null;
     this.unsubscribe = this.plugin.onStateChange(() => this.render());
     this.render();
     return Promise.resolve();
@@ -3596,13 +3047,22 @@ var AnnotationSidebarView = class extends import_obsidian5.ItemView {
     const active = this.contentEl.ownerDocument.activeElement;
     if (active && this.contentEl.contains(active) && active.tagName === "TEXTAREA") return;
     const root = this.contentEl;
+    const file = this.plugin.activeMarkdownFile();
+    const key = this.renderKey(file);
+    if (key === this.renderedKey && !this.freshOpen) {
+      if (file) {
+        const reveal = this.plugin.consumePendingReveal(file.path);
+        if (reveal) this.scrollToCard(reveal.id, { flash: reveal.flash, focus: reveal.focus });
+      }
+      return;
+    }
+    this.renderedKey = key;
     const prevScroll = root.scrollTop;
     const searchCaret = active instanceof HTMLInputElement && active.hasClass("mdann-search-input") ? active.selectionStart : null;
     root.empty();
     root.addClass("mdann-sidebar");
     this.cardEls.clear();
     this.visibleOrder = [];
-    const file = this.plugin.activeMarkdownFile();
     if (!file) {
       root.createEl("p", { text: "Open a note to see its annotations.", cls: "mdann-empty" });
       return;
@@ -3668,6 +3128,33 @@ var AnnotationSidebarView = class extends import_obsidian5.ItemView {
     }
     this.restoreSearchFocus(searchCaret);
     this.applyRevealOrRestore(file.path, prevScroll);
+  }
+  // Everything render() draws from, as one comparable string: the note,
+  // its annotations and where they resolved (line numbers included, since
+  // comment cards show them), the toolbar state, and the settings that style
+  // the cards.
+  renderKey(file) {
+    if (!file) return "none";
+    const state = this.plugin.getState(file.path);
+    const placed = [];
+    if (state) {
+      for (const a of state.annotations) {
+        const o = state.outcomes.get(a.id);
+        placed.push(
+          (o == null ? void 0 : o.status) === "matched" ? [a.id, "m", o.start, a.type === "comment" ? lineNumberAt(state.body, o.start) : 0] : [a.id, o ? o.reason : "none", 0, 0]
+        );
+      }
+    }
+    return JSON.stringify([
+      file.path,
+      file.basename,
+      state ? state.annotations : null,
+      state ? state.unparseable : null,
+      placed,
+      this.searchQuery,
+      this.categoryFilter,
+      this.plugin.settings
+    ]);
   }
   // "Annotations (3)" normally; "Annotations (3 of 11)" while narrowed.
   countLabel(name, shown, total) {
@@ -3798,7 +3285,7 @@ var AnnotationSidebarView = class extends import_obsidian5.ItemView {
     );
     btn.addEventListener("click", () => {
       const repaired = this.plugin.repairOrphansInNote(path);
-      new import_obsidian5.Notice(
+      new import_obsidian4.Notice(
         repaired === 0 ? "MD Annotation: no orphan could be placed with confidence" : `MD Annotation: re-anchored ${repaired} orphan${repaired === 1 ? "" : "s"}`
       );
     });
@@ -3807,7 +3294,7 @@ var AnnotationSidebarView = class extends import_obsidian5.ItemView {
     del.addEventListener("click", () => {
       const count = this.plugin.orphanCount(path);
       if (count === 0) {
-        new import_obsidian5.Notice("MD Annotation: no orphans to delete");
+        new import_obsidian4.Notice("MD Annotation: no orphans to delete");
         return;
       }
       new SidebarConfirmModal(
@@ -3815,7 +3302,7 @@ var AnnotationSidebarView = class extends import_obsidian5.ItemView {
         `Delete ${count} orphaned annotation${count === 1 ? "" : "s"} from this note? This cannot be undone.`,
         () => {
           const deleted = this.plugin.deleteOrphansInNote(path);
-          new import_obsidian5.Notice(
+          new import_obsidian4.Notice(
             `MD Annotation: deleted ${deleted} orphaned annotation${deleted === 1 ? "" : "s"}`
           );
         }
@@ -3841,9 +3328,9 @@ var AnnotationSidebarView = class extends import_obsidian5.ItemView {
     if (isPointComment && commentNumber !== void 0) {
       quote.createEl("span", { text: String(commentNumber), cls: "mdann-card-num" });
     }
-    const excerpt3 = annotation.selector.exact.length > 120 ? annotation.selector.exact.slice(0, 120) + "\u2026" : annotation.selector.exact;
+    const excerpt2 = annotation.selector.exact.length > 120 ? annotation.selector.exact.slice(0, 120) + "\u2026" : annotation.selector.exact;
     const chip = quote.createEl("span", {
-      text: isPointComment ? "comment marker" : excerpt3 === "" ? "(empty quote)" : excerpt3,
+      text: isPointComment ? "comment marker" : excerpt2 === "" ? "(empty quote)" : excerpt2,
       cls: highlightClasses(annotation.type, annotation.category, this.plugin.settings)
     });
     chip.setCssProps(highlightStyleVars(annotation.type, annotation.category, this.plugin.settings));
@@ -3919,14 +3406,16 @@ var AnnotationSidebarView = class extends import_obsidian5.ItemView {
         cls: "mdann-status-icon" + (annotation.status === "closed" ? " is-closed" : "")
       });
       statusBtn.addEventListener("click", () => {
-        this.plugin.setStatus(path, annotation.id, annotation.status === "open" ? "closed" : "open");
+        var _a, _b, _c;
+        const current = (_c = (_b = (_a = this.plugin.getState(path)) == null ? void 0 : _a.annotations.find((a) => a.id === annotation.id)) == null ? void 0 : _b.status) != null ? _c : annotation.status;
+        this.plugin.setStatus(path, annotation.id, current === "open" ? "closed" : "open");
       });
     }
     const delBtn = row.createEl("button", {
       cls: "mdann-icon-btn mdann-delete-btn",
       attr: { type: "button", "aria-label": "Delete" }
     });
-    (0, import_obsidian5.setIcon)(delBtn, "circle-x");
+    (0, import_obsidian4.setIcon)(delBtn, "circle-x");
     delBtn.addEventListener("click", () => {
       this.confirmDelete(annotation, () => this.plugin.deleteAnnotation(path, annotation.id));
     });
@@ -3950,7 +3439,7 @@ var AnnotationSidebarView = class extends import_obsidian5.ItemView {
     });
   }
 };
-var SidebarConfirmModal = class extends import_obsidian5.Modal {
+var SidebarConfirmModal = class extends import_obsidian4.Modal {
   constructor(app, message, onConfirm) {
     super(app);
     this.message = message;
@@ -3981,25 +3470,1161 @@ var SidebarConfirmModal = class extends import_obsidian5.Modal {
   }
 };
 
+// src/navigation.ts
+var SYNC_DEBOUNCE_MS = 150;
+var TEXT_FLASH_MS = 1200;
+var TOGGLE_RIGHT_SIDEBAR_COMMAND_ID = "app:toggle-right-sidebar";
+var Navigation = class {
+  constructor(app, host) {
+    this.app = app;
+    this.host = host;
+    // A one-shot request the sidebar consumes on its next render: scroll to
+    // (and optionally flash/focus) the entry for `id`.
+    this.pendingReveal = null;
+    this.syncTimer = null;
+  }
+  dispose() {
+    if (this.syncTimer !== null) {
+      window.clearTimeout(this.syncTimer);
+      this.syncTimer = null;
+    }
+  }
+  // A note was renamed: a reveal still waiting for the sidebar follows it.
+  renamePath(oldPath, newPath) {
+    var _a;
+    if (((_a = this.pendingReveal) == null ? void 0 : _a.path) === oldPath) this.pendingReveal.path = newPath;
+  }
+  // Sidebar entry → the annotation in the note. Governed by the General-tab
+  // "Sidebar click jumps to text" toggle.
+  async jumpToAnnotation(path, id) {
+    var _a, _b, _c;
+    if (!this.host.settings.sidebarClickJumpsToText) return;
+    const outcome = (_a = this.host.getState(path)) == null ? void 0 : _a.outcomes.get(id);
+    if (!outcome || outcome.status !== "matched") return;
+    let view = this.app.workspace.getActiveViewOfType(import_obsidian5.MarkdownView);
+    if (!view || ((_b = view.file) == null ? void 0 : _b.path) !== path) {
+      await this.app.workspace.openLinkText(path, "", false);
+      view = this.app.workspace.getActiveViewOfType(import_obsidian5.MarkdownView);
+    }
+    if (!view || ((_c = view.file) == null ? void 0 : _c.path) !== path) return;
+    const editor = view.editor;
+    const from = editor.offsetToPos(outcome.start);
+    const to = editor.offsetToPos(outcome.end);
+    editor.setSelection(from, to);
+    editor.scrollIntoView({ from, to }, true);
+    this.flashAnnotationInText(id);
+  }
+  // Called when annotated text or a comment marker is clicked in the editor
+  // or Reading view: open the sidebar, scroll to the entry, flash it, and
+  // focus its comment box. Governed by "Text click jumps to sidebar".
+  revealAnnotation(path, id) {
+    if (!this.host.settings.textClickJumpsToSidebar) return;
+    void this.revealInSidebar(path, id, { flash: true, focus: true, activate: true });
+  }
+  // A gutter card was clicked: scroll the sidebar to the same entry, but only
+  // when it is already open. Opening it would move panes around underneath
+  // the click, and focusing its comment box would steal the caret from the
+  // card the user just clicked into — so this reveals without doing either.
+  revealFromGutter(path, id) {
+    if (!this.hasSidebar()) return;
+    void this.revealInSidebar(path, id, { flash: true, focus: false, activate: false });
+  }
+  // Cursor moved in an editor — when sync is on and the sidebar is open,
+  // scroll it to the nearest entry.
+  onEditorSelectionChange(view) {
+    if (!this.host.settings.syncTextAndSidebar) return;
+    const path = editorViewPath(view);
+    if (path === null || !this.hasSidebar()) return;
+    const offset = view.state.selection.main.head;
+    if (this.syncTimer !== null) window.clearTimeout(this.syncTimer);
+    this.syncTimer = window.setTimeout(() => {
+      this.syncTimer = null;
+      const state = this.host.getState(path);
+      if (!state) return;
+      const id = nearestAnnotationId(state.annotations, state.outcomes, offset);
+      if (id) void this.revealInSidebar(path, id, { flash: false, focus: false, activate: false });
+    }, SYNC_DEBOUNCE_MS);
+  }
+  // The matched entry nearest the active editor's cursor (used to scroll the
+  // sidebar on open and when sync is switched on).
+  nearestToCursor(path) {
+    var _a;
+    const state = this.host.getState(path);
+    if (!state) return null;
+    let offset = 0;
+    const view = this.app.workspace.getActiveViewOfType(import_obsidian5.MarkdownView);
+    if (view && ((_a = view.file) == null ? void 0 : _a.path) === path) {
+      offset = view.editor.posToOffset(view.editor.getCursor("head"));
+    }
+    return nearestAnnotationId(state.annotations, state.outcomes, offset);
+  }
+  async revealInSidebar(path, id, opts) {
+    this.pendingReveal = { path, id, flash: opts.flash, focus: opts.focus };
+    if (opts.activate) await this.activateSidebar();
+    this.host.notifyChange();
+  }
+  consumePendingReveal(path) {
+    const reveal = this.pendingReveal;
+    if (reveal && reveal.path === path) {
+      this.pendingReveal = null;
+      return { id: reveal.id, flash: reveal.flash, focus: reveal.focus };
+    }
+    return null;
+  }
+  hasSidebar() {
+    return this.app.workspace.getLeavesOfType(SIDEBAR_VIEW_TYPE).length > 0;
+  }
+  // Briefly highlight every rendered occurrence of an annotation in the note.
+  // The sidebar also fires it when you click into an entry's Note field — the
+  // flash points out where that entry lives in the text.
+  flashAnnotationInText(id) {
+    const selector = `[data-mdann-id="${CSS.escape(id)}"]`;
+    this.app.workspace.iterateAllLeaves((leaf) => {
+      for (const el of Array.from(leaf.view.containerEl.querySelectorAll(selector))) {
+        const node = el;
+        node.addClass("mdann-flash-text");
+        window.setTimeout(() => node.removeClass("mdann-flash-text"), TEXT_FLASH_MS);
+      }
+    });
+  }
+  async activateSidebar() {
+    const existing = this.app.workspace.getLeavesOfType(SIDEBAR_VIEW_TYPE)[0];
+    if (existing) {
+      await this.app.workspace.revealLeaf(existing);
+      return;
+    }
+    const leaf = this.app.workspace.getRightLeaf(false);
+    if (!leaf) return;
+    await leaf.setViewState({ type: SIDEBAR_VIEW_TYPE, active: true });
+    await this.app.workspace.revealLeaf(leaf);
+  }
+  // Ribbon icon / command entry point: closes the sidebar if it's the
+  // front-most tab in an expanded right split, otherwise reveals it (same
+  // as activateSidebar). Other call sites (new comment, explicit reveal
+  // from the note) always want a reveal and must keep calling
+  // activateSidebar directly — they must never toggle the sidebar shut.
+  async toggleSidebar() {
+    const existing = this.app.workspace.getLeavesOfType(SIDEBAR_VIEW_TYPE)[0];
+    const visible = existing !== void 0 && !this.app.workspace.rightSplit.collapsed && existing.view.containerEl.offsetParent !== null;
+    if (visible) {
+      this.app.commands.executeCommandById(TOGGLE_RIGHT_SIDEBAR_COMMAND_ID);
+      return;
+    }
+    await this.activateSidebar();
+  }
+};
+
+// src/settingsTab.ts
+var import_obsidian6 = require("obsidian");
+
+// src/ui/toolbarHighlight.ts
+var SKIP_ITEM_TYPES = /* @__PURE__ */ new Set(["separator", "break", "spreader", "group"]);
+var HIGHLIGHT_CLASS2 = "mdann-toolbar-highlight";
+function getNoteToolbarPlugin(app) {
+  var _a, _b;
+  const registry = app.plugins;
+  if (!((_a = registry == null ? void 0 : registry.enabledPlugins) == null ? void 0 : _a.has("note-toolbar"))) return null;
+  const plugin = (_b = registry.plugins) == null ? void 0 : _b["note-toolbar"];
+  return plugin !== null && typeof plugin === "object" ? plugin : null;
+}
+function rawToolbars(app) {
+  var _a, _b;
+  const toolbars = (_b = (_a = getNoteToolbarPlugin(app)) == null ? void 0 : _a.settings) == null ? void 0 : _b.toolbars;
+  return Array.isArray(toolbars) ? toolbars : [];
+}
+function rawItems(toolbar) {
+  return Array.isArray(toolbar.items) ? toolbar.items : [];
+}
+function isNoteToolbarAvailable(app) {
+  return getNoteToolbarPlugin(app) !== null;
+}
+function listToolbars(app) {
+  return rawToolbars(app).filter((t) => typeof t.uuid === "string").map((t) => ({
+    uuid: t.uuid,
+    name: typeof t.name === "string" && t.name !== "" ? t.name : "(untitled toolbar)"
+  }));
+}
+function listHighlightableItems(app, toolbarUuid) {
+  const toolbar = rawToolbars(app).find((t) => t.uuid === toolbarUuid);
+  if (!toolbar) return [];
+  return rawItems(toolbar).filter((i) => typeof i.uuid === "string").filter((i) => {
+    var _a;
+    const type = (_a = i.linkAttr) == null ? void 0 : _a.type;
+    return typeof type === "string" && !SKIP_ITEM_TYPES.has(type);
+  }).filter(
+    (i) => typeof i.label === "string" && i.label !== "" || typeof i.icon === "string" && i.icon !== ""
+  ).map((i) => ({
+    uuid: i.uuid,
+    label: typeof i.label === "string" ? i.label : "",
+    tooltip: typeof i.tooltip === "string" ? i.tooltip : "",
+    icon: typeof i.icon === "string" ? i.icon : ""
+  }));
+}
+function itemDisplayName(item) {
+  return item.label || item.tooltip || item.icon || "(untitled item)";
+}
+var ToolbarHighlighter = class {
+  constructor(app, getTargets) {
+    this.app = app;
+    this.getTargets = getTargets;
+  }
+  // Re-applies every target for the current toggle states. Cheap and
+  // idempotent, so it is safe to call on any workspace event.
+  refresh() {
+    var _a;
+    this.clear();
+    const targets = this.getTargets().filter(
+      (t) => t.highlight.toolbarUuid !== "" && t.highlight.itemUuid !== ""
+    );
+    if (targets.length === 0) return;
+    const containers = this.toolbarContainers();
+    if (containers.length === 0) return;
+    for (const { highlight, active } of targets) {
+      const toolbar = rawToolbars(this.app).find((t) => t.uuid === highlight.toolbarUuid);
+      if (!toolbar) continue;
+      const index = rawItems(toolbar).findIndex((i) => i.uuid === highlight.itemUuid);
+      if (index === -1) continue;
+      for (const container of containers) {
+        if (container.id !== highlight.toolbarUuid) continue;
+        const target = (_a = container.querySelector(`li[data-index="${index}"]`)) == null ? void 0 : _a.firstElementChild;
+        if (!(target instanceof HTMLElement)) continue;
+        const dark = target.ownerDocument.body.classList.contains("theme-dark");
+        const bg = toolbarHighlightColor(highlight, active, dark);
+        if (bg === "") continue;
+        target.addClass(HIGHLIGHT_CLASS2);
+        target.style.setProperty("background-color", bg);
+      }
+    }
+  }
+  // Removes every colour this plugin applied, wherever it currently lives.
+  clear() {
+    for (const container of this.toolbarContainers()) {
+      for (const el of Array.from(
+        container.querySelectorAll(`.${HIGHLIGHT_CLASS2}`)
+      )) {
+        el.removeClass(HIGHLIGHT_CLASS2);
+        el.style.removeProperty("background-color");
+        el.style.removeProperty("color");
+      }
+    }
+  }
+  // Every rendered Note Toolbar container across the workspace. Walking the
+  // leaves rather than one document means popout windows are covered too.
+  toolbarContainers() {
+    const containers = [];
+    this.app.workspace.iterateAllLeaves((leaf) => {
+      containers.push(
+        ...Array.from(
+          leaf.view.containerEl.querySelectorAll(".cg-note-toolbar-container")
+        )
+      );
+    });
+    return containers;
+  }
+};
+
+// src/settingsTab.ts
+var SLIDER_SAVE_DEBOUNCE_MS = 250;
+function isValidHex2(v) {
+  return /^#[0-9a-fA-F]{6}$/.test(v);
+}
+function enabledColor2(opt) {
+  return opt.enabled && isValidHex2(opt.color) ? opt.color : "";
+}
+var MdAnnotationSettingTab = class extends import_obsidian6.PluginSettingTab {
+  constructor(app, plugin) {
+    super(app, plugin);
+    this.plugin = plugin;
+    this.pendingCategoryName = "";
+    this.activeTab = "general";
+    this.saveTimer = null;
+    // A redraw triggered by an in-tab control (renaming a category, picking a
+    // toolbar item, importing categories…) should leave the scroll position alone
+    // — display() rebuilds the whole pane from scratch, which would otherwise
+    // snap it back to the top every time. Only an explicit tab-bar click resets
+    // it, since that is a real navigation to different content.
+    this.resetScrollOnDisplay = false;
+  }
+  isDarkTheme() {
+    return this.containerEl.ownerDocument.body.classList.contains("theme-dark");
+  }
+  display() {
+    const { containerEl } = this;
+    const prevScroll = containerEl.scrollTop;
+    const resetScroll = this.resetScrollOnDisplay;
+    this.resetScrollOnDisplay = false;
+    containerEl.empty();
+    containerEl.addClass("mdann-settings");
+    containerEl.createDiv({
+      cls: "mdann-settings-version",
+      text: `MD Annotation v${this.plugin.manifest.version}`
+    });
+    const tabBar = containerEl.createDiv("mdann-tab-bar");
+    const tabs = [
+      { id: "general", label: "General" },
+      { id: "annotations", label: "Annotations" },
+      { id: "comments", label: "Comments" },
+      { id: "gutter", label: "Gutter" },
+      { id: "toolbar", label: "Note Toolbar" }
+    ];
+    for (const tab of tabs) {
+      const btn = tabBar.createEl("button", {
+        text: tab.label,
+        cls: "mdann-tab-btn" + (this.activeTab === tab.id ? " mdann-tab-btn-active" : "")
+      });
+      btn.addEventListener("click", () => {
+        this.activeTab = tab.id;
+        this.resetScrollOnDisplay = true;
+        this.display();
+      });
+    }
+    if (this.activeTab === "annotations") {
+      this.renderAnnotationsTab(containerEl);
+    } else if (this.activeTab === "comments") {
+      this.renderCommentsTab(containerEl);
+    } else if (this.activeTab === "gutter") {
+      this.renderGutterTab(containerEl);
+    } else if (this.activeTab === "toolbar") {
+      this.renderToolbarTab(containerEl);
+    } else {
+      this.renderGeneralTab(containerEl);
+    }
+    containerEl.scrollTop = resetScroll ? 0 : prevScroll;
+  }
+  async saveAndRefresh() {
+    await this.plugin.saveSettings();
+  }
+  // ── General tab ──────────────────────────────────────────────────────────
+  renderGeneralTab(containerEl) {
+    const infoPanel = containerEl.createDiv({ cls: "mdann-info-panel" });
+    const p1 = infoPanel.createEl("p");
+    p1.appendText("If you encounter errors or have questions, please submit an Issue on the ");
+    p1.createEl("a", {
+      text: "GitHub page",
+      href: "https://github.com/jsglazer/md-annotation",
+      attr: { target: "_blank", rel: "noopener" }
+    });
+    p1.appendText(".");
+    const p2 = infoPanel.createEl("p");
+    p2.appendText(
+      "Annotations and comments are queryable from dataviewjs / datacorejs via "
+    );
+    p2.createEl("code", { text: "app.plugins.plugins['md-annotation'].api" });
+    p2.appendText(".");
+    new import_obsidian6.Setting(containerEl).setName("Author").setDesc("Name recorded on every annotation and comment you create").addText(
+      (text) => text.setValue(this.plugin.settings.author).onChange(async (value) => {
+        this.plugin.settings.author = value.trim();
+        await this.plugin.saveSettings();
+      })
+    );
+    this.renderNavigationSection(containerEl);
+    this.renderNoteLayoutSection(containerEl);
+    this.renderOrphanSection(containerEl);
+    this.renderCategoryTransferSection(containerEl);
+  }
+  // ── Gutter tab ───────────────────────────────────────────────────────────
+  // Everything about the margin gutter in one place: what it shows, which
+  // margin each type uses, and how wide it is. The optional Note Toolbar
+  // items that light up with it live on their own tab.
+  renderGutterTab(containerEl) {
+    containerEl.createEl("p", {
+      text: "Notes can be shown as cards in the margin, level with the line they are anchored to, and edited in place \u2014 in Live Preview, Source mode and Reading view. A gutter is dropped automatically while a pane is too narrow to give up the space.",
+      cls: "setting-item-description"
+    });
+    new import_obsidian6.Setting(containerEl).setName("Annotation gutter").setHeading();
+    this.renderToggle(
+      containerEl,
+      "Show annotations in the gutter",
+      `Show each annotation's note as a card in the margin beside its line (also toggled by the "Show/hide annotations in the gutter" command)`,
+      () => this.plugin.settings.gutterAnnotationsEnabled,
+      (v) => {
+        this.plugin.settings.gutterAnnotationsEnabled = v;
+      }
+    );
+    this.renderGutterSide(
+      containerEl,
+      "Annotation gutter side",
+      "Which margin annotation cards sit in",
+      () => this.plugin.settings.gutterAnnotationsSide,
+      (v) => {
+        this.plugin.settings.gutterAnnotationsSide = v;
+      }
+    );
+    new import_obsidian6.Setting(containerEl).setName("Comment gutter").setHeading();
+    this.renderToggle(
+      containerEl,
+      "Show comments in the gutter",
+      'Show each comment as a card in the margin beside its marker (also toggled by the "Show/hide comments in the gutter" command)',
+      () => this.plugin.settings.gutterCommentsEnabled,
+      (v) => {
+        this.plugin.settings.gutterCommentsEnabled = v;
+      }
+    );
+    this.renderGutterSide(
+      containerEl,
+      "Comment gutter side",
+      "Which margin comment cards sit in",
+      () => this.plugin.settings.gutterCommentsSide,
+      (v) => {
+        this.plugin.settings.gutterCommentsSide = v;
+      }
+    );
+    new import_obsidian6.Setting(containerEl).setName("When to reserve the margin").setHeading();
+    this.renderToggle(
+      containerEl,
+      "Only on notes with annotations",
+      "Keep the margin for notes that actually have something to show in it, instead of every note. The text reflows when a note gains its first annotation or loses its last \u2014 the change is animated, and a margin already open stays open while an annotation is being re-anchored",
+      () => this.plugin.settings.gutterOnlyWhenAnnotated,
+      (v) => {
+        this.plugin.settings.gutterOnlyWhenAnnotated = v;
+      }
+    );
+    new import_obsidian6.Setting(containerEl).setName("Size").setHeading();
+    new import_obsidian6.Setting(containerEl).setName("Gutter width").setDesc("Room each gutter takes from the note, in pixels").addSlider(
+      (slider) => slider.setLimits(GUTTER_MIN_WIDTH, GUTTER_MAX_WIDTH, 10).setValue(clampGutterWidth(this.plugin.settings.gutterWidth)).setDynamicTooltip().onChange((value) => {
+        this.plugin.settings.gutterWidth = clampGutterWidth(value);
+        this.saveDebounced();
+      })
+    );
+    this.renderGutterFontSize(
+      containerEl,
+      "Annotation card font size",
+      () => this.plugin.settings.gutterAnnotationsFontSize,
+      (v) => {
+        this.plugin.settings.gutterAnnotationsFontSize = v;
+      }
+    );
+    this.renderGutterFontSize(
+      containerEl,
+      "Comment card font size",
+      () => this.plugin.settings.gutterCommentsFontSize,
+      (v) => {
+        this.plugin.settings.gutterCommentsFontSize = v;
+      }
+    );
+  }
+  // ── Note Toolbar tab ─────────────────────────────────────────────────────
+  // Note Toolbar has no API for third-party styling, so the tab simply says
+  // so when the plugin is not installed — there is nothing to point at.
+  renderToolbarTab(containerEl) {
+    new import_obsidian6.Setting(containerEl).setName("Note Toolbar buttons").setHeading();
+    if (!isNoteToolbarAvailable(this.app)) {
+      containerEl.createEl("p", {
+        text: "Install and enable the Note Toolbar plugin to have one of its buttons change colour while the toggle it runs is on.",
+        cls: "setting-item-description"
+      });
+      return;
+    }
+    containerEl.createEl("p", {
+      text: `Pick the toolbar button that runs each toggle command below and it will take the On colour while that toggle is on, so the toolbar reads as pressed, and the Off colour while it is off. Either colour left unticked leaves the button to Note Toolbar for that state \u2014 Off is unticked by default, so only "on" stands out. Backgrounds only: the icon and label colour stay Note Toolbar's.`,
+      cls: "setting-item-description"
+    });
+    this.renderToolbarItemPicker(
+      containerEl,
+      "Annotations button",
+      this.plugin.settings.gutterAnnotationsToolbar
+    );
+    this.renderToolbarItemPicker(
+      containerEl,
+      "Comments button",
+      this.plugin.settings.gutterCommentsToolbar
+    );
+    this.renderToolbarItemPicker(
+      containerEl,
+      "Text click jumps to sidebar button",
+      this.plugin.settings.textClickJumpToolbar
+    );
+    this.renderToolbarHighlightGrid(containerEl);
+  }
+  // Toolbar + item dropdowns for one of the two buttons. Changing the toolbar
+  // clears the item, since item uuids belong to a single toolbar.
+  renderToolbarItemPicker(containerEl, name, highlight) {
+    new import_obsidian6.Setting(containerEl).setName(name).setDesc("Toolbar, then the button within it").addDropdown((dropdown) => {
+      dropdown.addOption("", "None");
+      for (const toolbar of listToolbars(this.app)) {
+        dropdown.addOption(toolbar.uuid, toolbar.name);
+      }
+      dropdown.setValue(highlight.toolbarUuid).onChange(async (value) => {
+        highlight.toolbarUuid = value;
+        highlight.itemUuid = "";
+        await this.saveAndRefresh();
+        this.display();
+      });
+    }).addDropdown((dropdown) => {
+      const items = highlight.toolbarUuid ? listHighlightableItems(this.app, highlight.toolbarUuid) : [];
+      dropdown.addOption("", items.length === 0 ? "No buttons" : "None");
+      for (const item of items) dropdown.addOption(item.uuid, itemDisplayName(item));
+      dropdown.setDisabled(items.length === 0);
+      dropdown.setValue(highlight.itemUuid).onChange(async (value) => {
+        highlight.itemUuid = value;
+        await this.saveAndRefresh();
+      });
+    });
+  }
+  // The three colour rows, laid out like the category grid so light/dark per
+  // button reads the same way here as everywhere else in these settings. The
+  // per-theme pair is On/Off rather than Fr/Bg: a toolbar button only ever
+  // takes a background from this plugin.
+  renderToolbarHighlightGrid(containerEl) {
+    const wrap = containerEl.createDiv("mdann-grid-wrap");
+    const table = wrap.createEl("table", { cls: "mdann-grid-table" });
+    const thead = table.createEl("thead");
+    const r1 = thead.createEl("tr");
+    r1.createEl("th", { text: "Button", attr: { rowspan: "2" }, cls: "mdann-grid-name-h" });
+    r1.createEl("th", { text: "Light", attr: { colspan: "2" }, cls: "mdann-grid-sep" });
+    r1.createEl("th", { text: "Dark", attr: { colspan: "2" }, cls: "mdann-grid-sep" });
+    r1.createEl("th", { text: "Example", attr: { rowspan: "2" }, cls: "mdann-grid-sep" });
+    const r2 = thead.createEl("tr");
+    for (let i = 0; i < 4; i++) {
+      r2.createEl("th", {
+        text: i % 2 === 0 ? "On" : "Off",
+        cls: i % 2 === 0 ? "mdann-grid-sep" : ""
+      });
+    }
+    const tbody = table.createEl("tbody");
+    this.renderToolbarHighlightRow(tbody, "Annotations", this.plugin.settings.gutterAnnotationsToolbar);
+    this.renderToolbarHighlightRow(tbody, "Comments", this.plugin.settings.gutterCommentsToolbar);
+    this.renderToolbarHighlightRow(tbody, "Text click", this.plugin.settings.textClickJumpToolbar);
+  }
+  renderToolbarHighlightRow(tbody, label, highlight) {
+    const tr = tbody.createEl("tr");
+    tr.createEl("td", { text: label, cls: "mdann-grid-name" });
+    let exampleTd = null;
+    const refreshExample = () => {
+      if (!exampleTd) return;
+      exampleTd.empty();
+      const theme = this.isDarkTheme() ? "dark" : "light";
+      this.appendExampleSpan(exampleTd, "On", "", enabledColor2(highlight.on[theme]), "");
+      exampleTd.appendText(" ");
+      this.appendExampleSpan(exampleTd, "Off", "", enabledColor2(highlight.off[theme]), "");
+    };
+    for (const theme of ["light", "dark"]) {
+      for (const state of ["on", "off"]) {
+        const td = tr.createEl("td", { cls: state === "on" ? "mdann-grid-sep" : "" });
+        this.renderColorCell(td, highlight[state][theme], refreshExample);
+      }
+    }
+    exampleTd = tr.createEl("td", { cls: "mdann-grid-example mdann-grid-sep" });
+    refreshExample();
+  }
+  saveDebounced() {
+    if (this.saveTimer !== null) window.clearTimeout(this.saveTimer);
+    this.saveTimer = window.setTimeout(() => {
+      this.saveTimer = null;
+      void this.saveAndRefresh();
+    }, SLIDER_SAVE_DEBOUNCE_MS);
+  }
+  // Left/right chooser for one annotation type's gutter cards.
+  renderGutterSide(containerEl, name, desc, getValue, setValue) {
+    new import_obsidian6.Setting(containerEl).setName(name).setDesc(desc).addDropdown(
+      (dropdown) => dropdown.addOption("left", "Left").addOption("right", "Right").setValue(getValue()).onChange(async (value) => {
+        setValue(value === "left" ? "left" : "right");
+        await this.saveAndRefresh();
+      })
+    );
+  }
+  // Font size for one type's gutter cards. Separate from a category's own Size
+  // column (Annotations/Comments tabs) — that one styles the in-text highlight
+  // and the sidebar quote chip; this one styles only the gutter card, on
+  // either editor or Reading-view gutters. Same free-text validation as the
+  // per-category field: a plain CSS length or bare keyword, reverting on blur
+  // otherwise.
+  renderGutterFontSize(containerEl, name, getValue, setValue) {
+    new import_obsidian6.Setting(containerEl).setName(name).setDesc("Example: 13px. Leave blank to use the default. Does not affect the sidebar.").addText((text) => {
+      text.setPlaceholder("\u2014").setValue(getValue());
+      text.inputEl.addEventListener("change", () => {
+        const value = text.getValue().trim();
+        if (value !== "" && !isValidFontSize(value)) {
+          new import_obsidian6.Notice(`"${value}" is not a valid font size`);
+          text.setValue(getValue());
+          return;
+        }
+        setValue(value);
+        text.setValue(value);
+        void this.saveAndRefresh();
+      });
+    });
+  }
+  // The three text ⇄ sidebar navigation behaviours, each independently
+  // switchable. All default on.
+  renderNavigationSection(containerEl) {
+    new import_obsidian6.Setting(containerEl).setName("Navigation").setHeading();
+    this.renderToggle(
+      containerEl,
+      "Sync text and sidebar",
+      'Moving the cursor in the note scrolls the sidebar to the nearest entry (also toggled by the "Sync text and sidebar" command)',
+      () => this.plugin.settings.syncTextAndSidebar,
+      (v) => {
+        this.plugin.settings.syncTextAndSidebar = v;
+      }
+    );
+    this.renderToggle(
+      containerEl,
+      "Sidebar click jumps to text",
+      "Clicking an annotation or comment entry in the sidebar selects and scrolls to that text in the note",
+      () => this.plugin.settings.sidebarClickJumpsToText,
+      (v) => {
+        this.plugin.settings.sidebarClickJumpsToText = v;
+      }
+    );
+    this.renderToggle(
+      containerEl,
+      "Text click jumps to sidebar",
+      'Clicking annotated text or a comment marker opens the sidebar, scrolls to that entry and puts the cursor in its comment box (also toggled by the "Text click jumps to sidebar" command). Turn off if clicking into an annotation to select or copy text keeps distractingly popping the sidebar open.',
+      () => this.plugin.settings.textClickJumpsToSidebar,
+      (v) => {
+        this.plugin.settings.textClickJumpsToSidebar = v;
+      }
+    );
+  }
+  // What the note itself looks like around the annotation data: whether the
+  // storage block at the foot of the file is visible at all, and whether the
+  // end of the body text is marked with a rule.
+  renderNoteLayoutSection(containerEl) {
+    new import_obsidian6.Setting(containerEl).setName("Note layout").setHeading();
+    this.renderToggle(
+      containerEl,
+      "Hide the annotation block",
+      'Collapse the %%md-annotation block at the foot of the note in Live Preview and Source mode, so its JSON stops competing with your text (also toggled by the "Show/hide the annotation block" command). Reading view never shows it. The block is only hidden from view \u2014 it is still there, and still written to.',
+      () => this.plugin.settings.hideAnnotationBlock,
+      (v) => {
+        this.plugin.settings.hideAnnotationBlock = v;
+      }
+    );
+    this.renderToggle(
+      containerEl,
+      "Show a line at the end of the text",
+      'Draw a rule under the last line of body text, so the note has a visible bottom edge once the annotation block is hidden (also toggled by the "Show/hide the end-of-text line" command)',
+      () => this.plugin.settings.bodyEndLineEnabled,
+      (v) => {
+        this.plugin.settings.bodyEndLineEnabled = v;
+      }
+    );
+    containerEl.createEl("p", {
+      text: "Colour of that rule, per theme. Uncheck a theme to fall back to whatever divider colour the theme itself uses.",
+      cls: "setting-item-description"
+    });
+    this.renderEndLineColors(containerEl);
+  }
+  // The rule's two colours, laid out like the other colour grids (checkbox,
+  // swatch, hex) but with one column per theme — a line has no Fr/Bg pair.
+  renderEndLineColors(containerEl) {
+    const wrap = containerEl.createDiv("mdann-grid-wrap");
+    const table = wrap.createEl("table", { cls: "mdann-grid-table" });
+    const thead = table.createEl("thead");
+    const hr = thead.createEl("tr");
+    hr.createEl("th", { text: "Light" });
+    hr.createEl("th", { text: "Dark", cls: "mdann-grid-sep" });
+    const tr = table.createEl("tbody").createEl("tr");
+    for (const theme of ["light", "dark"]) {
+      const td = tr.createEl("td", { cls: theme === "dark" ? "mdann-grid-sep" : "" });
+      this.renderColorCell(td, this.plugin.settings.bodyEndLineColor[theme], () => void 0);
+    }
+  }
+  // An annotation whose text was edited beyond recognition is orphaned rather
+  // than guessed at. The sidebar's "Fix orphans" button searches again at a
+  // lower bar; this makes that pass automatic.
+  renderOrphanSection(containerEl) {
+    new import_obsidian6.Setting(containerEl).setName("Orphaned annotations").setHeading();
+    containerEl.createEl("p", {
+      text: 'An annotation is orphaned when the text it was anchored to has changed too much to be recognised, or when two places in the note are equally good matches. Orphans are listed in their own section of the sidebar, where "Fix orphans" searches the note again at a lower confidence bar and re-anchors whatever it can place unambiguously. Anything still in doubt is left alone for you to re-anchor by hand.',
+      cls: "setting-item-description"
+    });
+    this.renderToggle(
+      containerEl,
+      "Fix orphans automatically",
+      "Run the same pass whenever a note is read, instead of waiting for the button. Off by default: a repair at the lower bar can move a highlight without you seeing it happen",
+      () => this.plugin.settings.autoRepairOrphans,
+      (v) => {
+        this.plugin.settings.autoRepairOrphans = v;
+      }
+    );
+    this.renderToggle(
+      containerEl,
+      "Tell me when an annotation orphans",
+      "Show a notice naming the annotation whose text has gone, with a button that deletes it on the spot. Ignoring the notice keeps the annotation \u2014 it is only ever removed by pressing that button, or from the sidebar",
+      () => this.plugin.settings.promptOnNewOrphan,
+      (v) => {
+        this.plugin.settings.promptOnNewOrphan = v;
+      }
+    );
+  }
+  // Categories are stored in this vault's own data.json. Obsidian Sync
+  // replicates a vault to itself on other devices — it never bridges two
+  // different vaults — so moving categories between vaults is an explicit
+  // copy/paste.
+  renderCategoryTransferSection(containerEl) {
+    new import_obsidian6.Setting(containerEl).setName("Share categories between vaults").setHeading();
+    containerEl.createEl("p", {
+      text: "Categories live in this vault only. Obsidian Sync copies a vault to your other devices, not to your other vaults, so categories added in one vault never appear in another. Export them here and import the result in the other vault.",
+      cls: "setting-item-description"
+    });
+    new import_obsidian6.Setting(containerEl).setName("Export categories").setDesc("Copy every category (and the comment style) to the clipboard as JSON").addButton(
+      (btn) => btn.setButtonText("Copy to clipboard").onClick(() => {
+        const json = exportCategories(this.plugin.settings);
+        void navigator.clipboard.writeText(json).then(
+          () => {
+            const count = Object.keys(this.plugin.settings.categoryStyles).length;
+            new import_obsidian6.Notice(`Copied ${count} category${count === 1 ? "" : "ies"} to the clipboard`);
+          },
+          () => new import_obsidian6.Notice("Could not write to the clipboard")
+        );
+      })
+    );
+    new import_obsidian6.Setting(containerEl).setName("Import categories").setDesc("Paste an exported payload to add its categories to this vault").addButton(
+      (btn) => btn.setButtonText("Paste and import").setCta().onClick(() => {
+        new ImportCategoriesModal(this.app, (text, mode) => this.importCategories(text, mode)).open();
+      })
+    );
+  }
+  // Returns an outcome message for the modal; null means the import ran and
+  // the modal can close.
+  importCategories(text, mode) {
+    const parsed = parseCategoriesImport(text);
+    if (!parsed) return "That does not look like an exported category payload.";
+    const result = mergeCategories(this.plugin.settings.categoryStyles, parsed.categoryStyles, mode);
+    this.plugin.settings.categoryStyles = result.categoryStyles;
+    if (parsed.commentStyle) this.plugin.settings.commentStyle = parsed.commentStyle;
+    void this.saveAndRefresh().then(() => this.display());
+    const added = result.added.length;
+    const skipped = result.skipped.length;
+    new import_obsidian6.Notice(
+      mode === "replace" ? `Replaced categories with ${added} imported categor${added === 1 ? "y" : "ies"}` : `Imported ${added} categor${added === 1 ? "y" : "ies"}` + (skipped > 0 ? `, kept ${skipped} already here` : "")
+    );
+    return null;
+  }
+  // ── Annotations tab ──────────────────────────────────────────────────────
+  renderAnnotationsTab(containerEl) {
+    new import_obsidian6.Setting(containerEl).setName("Annotation Visibility").setHeading();
+    this.renderToggle(
+      containerEl,
+      "Annotation colors",
+      'Apply category colors to annotated text (also toggled by the "Show/hide annotation colors" command)',
+      () => this.plugin.settings.annotationFormattingEnabled,
+      (v) => {
+        this.plugin.settings.annotationFormattingEnabled = v;
+      }
+    );
+    containerEl.createEl("p", {
+      // eslint-disable-next-line obsidianmd/ui/sentence-case -- 'Gutter' names a tab in this settings pane
+      text: "Margin cards for annotations live on the Gutter tab.",
+      cls: "setting-item-description"
+    });
+    new import_obsidian6.Setting(containerEl).setName("Annotation Categories").setHeading();
+    containerEl.createEl("p", {
+      text: "Per-category colors for annotations. Fr = text color, Bg = background. Each checkbox controls whether that color is applied. Uncheck Use to disable a row without deleting it. Renaming a category also updates every note that references the old name.",
+      cls: "setting-item-description"
+    });
+    this.renderCategoryGrid(containerEl);
+    new import_obsidian6.Setting(containerEl).setName("Add category").setDesc("Name shown in the category picker and stored on each annotation").addText(
+      (text) => text.setPlaceholder("Key").onChange((v) => {
+        this.pendingCategoryName = v.trim();
+      })
+    ).addButton(
+      (btn) => btn.setButtonText("Add").setCta().onClick(async () => {
+        const name = this.pendingCategoryName;
+        if (!name || isUnsafeKey(name) || this.plugin.settings.categoryStyles[name]) return;
+        this.plugin.settings.categoryStyles[name] = makeCategoryStyle();
+        await this.saveAndRefresh();
+        this.display();
+      })
+    );
+  }
+  renderCategoryGrid(containerEl) {
+    const names = Object.keys(this.plugin.settings.categoryStyles).sort();
+    if (names.length === 0) {
+      containerEl.createEl("p", {
+        text: "No categories configured yet \u2014 add one below.",
+        cls: "setting-item-description"
+      });
+      return;
+    }
+    const wrap = containerEl.createDiv("mdann-grid-wrap");
+    const table = wrap.createEl("table", { cls: "mdann-grid-table" });
+    const thead = table.createEl("thead");
+    const r1 = thead.createEl("tr");
+    r1.createEl("th", { text: "Use", attr: { rowspan: "2" } });
+    r1.createEl("th", { text: "Name", attr: { rowspan: "2" }, cls: "mdann-grid-name-h" });
+    r1.createEl("th", { text: "Light", attr: { colspan: "2" }, cls: "mdann-grid-sep" });
+    r1.createEl("th", { text: "Dark", attr: { colspan: "2" }, cls: "mdann-grid-sep" });
+    r1.createEl("th", { text: "Size", attr: { rowspan: "2" }, cls: "mdann-grid-sep" });
+    r1.createEl("th", { text: "Example", attr: { rowspan: "2" } });
+    r1.createEl("th", { text: "", attr: { rowspan: "2" } });
+    const r2 = thead.createEl("tr");
+    for (let i = 0; i < 4; i++) {
+      r2.createEl("th", {
+        text: i % 2 === 0 ? "Fr" : "Bg",
+        cls: i % 2 === 0 ? "mdann-grid-sep" : ""
+      });
+    }
+    const tbody = table.createEl("tbody");
+    for (const name of names) this.renderCategoryRow(tbody, name);
+  }
+  renderCategoryRow(tbody, name) {
+    const style = this.plugin.settings.categoryStyles[name];
+    if (!style) return;
+    const tr = tbody.createEl("tr");
+    tr.toggleClass("mdann-grid-row-unused", !style.use);
+    const useTd = tr.createEl("td");
+    const useCheck = useTd.createEl("input", {
+      attr: { type: "checkbox" },
+      cls: "mdann-grid-check"
+    });
+    useCheck.checked = style.use;
+    useCheck.addEventListener("change", () => {
+      style.use = useCheck.checked;
+      tr.toggleClass("mdann-grid-row-unused", !style.use);
+      void this.saveAndRefresh();
+    });
+    this.renderCategoryNameCell(tr, name);
+    let exampleTd = null;
+    const refreshExample = () => {
+      if (exampleTd) this.renderCategoryExample(exampleTd, name);
+    };
+    for (const theme of ["light", "dark"]) {
+      for (const field of ["fr", "bg"]) {
+        const td = tr.createEl("td", { cls: field === "fr" ? "mdann-grid-sep" : "" });
+        this.renderColorCell(td, style[theme][field], refreshExample);
+      }
+    }
+    const sizeTd = tr.createEl("td", { cls: "mdann-grid-sep" });
+    const sizeInput = sizeTd.createEl("input", {
+      cls: "mdann-grid-size-input",
+      attr: { type: "text", placeholder: "\u2014" }
+    });
+    sizeInput.value = style.fontSize;
+    sizeInput.addEventListener("change", () => {
+      style.fontSize = sizeInput.value.trim();
+      void this.saveAndRefresh();
+      refreshExample();
+    });
+    exampleTd = tr.createEl("td", { cls: "mdann-grid-example" });
+    refreshExample();
+    const delTd = tr.createEl("td");
+    const delBtn = delTd.createEl("button", { text: "Del", cls: "mdann-grid-del" });
+    delBtn.addEventListener("click", () => {
+      if (Object.keys(this.plugin.settings.categoryStyles).length <= 1) {
+        new import_obsidian6.Notice("At least one category must remain");
+        return;
+      }
+      new ConfirmModal(this.app, `Delete the category "${name}"? This cannot be undone.`, () => {
+        delete this.plugin.settings.categoryStyles[name];
+        void this.saveAndRefresh().then(() => this.display());
+      }).open();
+    });
+  }
+  // Editable name cell: renaming a category moves its style to the new key AND
+  // rewrites the stored name in every annotated note (plugin.renameCategory).
+  // Validates against blanks, prototype-unsafe keys, and existing names; on
+  // a bad name the input reverts to the original and a Notice explains why.
+  renderCategoryNameCell(tr, name) {
+    const td = tr.createEl("td", { cls: "mdann-grid-name" });
+    const input = td.createEl("input", {
+      cls: "mdann-grid-name-input",
+      attr: { type: "text", spellcheck: "false" }
+    });
+    input.value = name;
+    const commit = () => {
+      const next = input.value.trim();
+      if (next === name) {
+        input.value = name;
+        return;
+      }
+      const styles = this.plugin.settings.categoryStyles;
+      if (!next || isUnsafeKey(next) || styles[next]) {
+        new import_obsidian6.Notice(
+          !next ? "Category name cannot be empty" : styles[next] ? `Category "${next}" already exists` : `"${next}" is not a valid category name`
+        );
+        input.value = name;
+        return;
+      }
+      void this.plugin.renameCategory(name, next).then((ok) => {
+        if (!ok) input.value = name;
+        this.display();
+      });
+    };
+    input.addEventListener("change", commit);
+    input.addEventListener("keydown", (e) => {
+      if (e.key === "Enter") {
+        e.preventDefault();
+        input.blur();
+      } else if (e.key === "Escape") {
+        input.value = name;
+        input.blur();
+      }
+    });
+  }
+  renderCategoryExample(td, name) {
+    td.empty();
+    const style = this.plugin.settings.categoryStyles[name];
+    if (!style) return;
+    const theme = this.isDarkTheme() ? "dark" : "light";
+    this.appendExampleSpan(
+      td,
+      "Sample text",
+      enabledColor2(style[theme].fr),
+      enabledColor2(style[theme].bg),
+      isValidFontSize(style.fontSize) ? style.fontSize.trim() : ""
+    );
+  }
+  appendExampleSpan(td, text, color, backgroundColor, fontSize) {
+    const span = td.createEl("span", { text });
+    span.setCssStyles({ color, backgroundColor, fontSize });
+  }
+  // One cell bound to a ColorOption: a checkbox, a swatch (native picker), and
+  // an editable hex field. The hex field is the primary way to read/set the
+  // color — type or paste #rrggbb (the # is optional) and the swatch follows.
+  // Setting a color by either control auto-enables the checkbox; the checkbox
+  // alone toggles whether the stored color is applied.
+  renderColorCell(td, opt, onChanged) {
+    const wrap = td.createDiv("mdann-grid-cell");
+    const check = wrap.createEl("input", { attr: { type: "checkbox" }, cls: "mdann-grid-check" });
+    check.checked = opt.enabled;
+    const picker = wrap.createEl("input", { attr: { type: "color" }, cls: "mdann-grid-color" });
+    picker.value = isValidHex2(opt.color) ? opt.color : "#888888";
+    const hex = wrap.createEl("input", {
+      cls: "mdann-grid-hex",
+      // eslint-disable-next-line obsidianmd/ui/sentence-case -- '#hex' is a hex-notation placeholder, not prose
+      attr: { type: "text", maxlength: "7", placeholder: "#hex", spellcheck: "false" }
+    });
+    hex.value = isValidHex2(opt.color) ? opt.color : "";
+    const autoEnable = () => {
+      if (!opt.enabled) {
+        opt.enabled = true;
+        check.checked = true;
+      }
+    };
+    check.addEventListener("change", () => {
+      opt.enabled = check.checked;
+      if (opt.enabled && !isValidHex2(opt.color)) {
+        opt.color = picker.value;
+        hex.value = picker.value;
+      }
+      void this.saveAndRefresh();
+      onChanged();
+    });
+    picker.addEventListener("input", () => {
+      opt.color = picker.value;
+      hex.value = picker.value;
+      autoEnable();
+      onChanged();
+    });
+    picker.addEventListener("change", () => {
+      opt.color = picker.value;
+      hex.value = picker.value;
+      void this.saveAndRefresh();
+      onChanged();
+    });
+    hex.addEventListener("input", () => {
+      const norm = normalizeHex(hex.value);
+      if (!norm) return;
+      opt.color = norm;
+      picker.value = norm;
+      autoEnable();
+      onChanged();
+    });
+    hex.addEventListener("change", () => {
+      const norm = normalizeHex(hex.value);
+      if (norm) {
+        hex.value = norm;
+        opt.color = norm;
+        picker.value = norm;
+        autoEnable();
+        void this.saveAndRefresh();
+        onChanged();
+      } else {
+        hex.value = isValidHex2(opt.color) ? opt.color : "";
+      }
+    });
+  }
+  // ── Comments tab ─────────────────────────────────────────────────────────
+  renderCommentsTab(containerEl) {
+    new import_obsidian6.Setting(containerEl).setName("Comment visibility").setHeading();
+    this.renderToggle(
+      containerEl,
+      "Hide comment markers",
+      "Hide comment markers entirely in Live Preview and Reading view",
+      () => this.plugin.settings.commentsHiddenEnabled,
+      (v) => {
+        this.plugin.settings.commentsHiddenEnabled = v;
+      }
+    );
+    this.renderToggle(
+      containerEl,
+      "Comment colors",
+      'Apply the comment colors to markers (also toggled by the "Show/hide comment colors" command)',
+      () => this.plugin.settings.commentsFormattingEnabled,
+      (v) => {
+        this.plugin.settings.commentsFormattingEnabled = v;
+      }
+    );
+    containerEl.createEl("p", {
+      // eslint-disable-next-line obsidianmd/ui/sentence-case -- 'Gutter' names a tab in this settings pane
+      text: "Margin cards for comments live on the Gutter tab.",
+      cls: "setting-item-description"
+    });
+    new import_obsidian6.Setting(containerEl).setName("Comment category").setHeading();
+    containerEl.createEl("p", {
+      text: "Colors for comment markers (comments are added with no text selected and render as a small icon at the insertion point). Fr = icon color, Bg = background.",
+      cls: "setting-item-description"
+    });
+    this.renderCommentGrid(containerEl, this.plugin.settings.commentStyle);
+  }
+  renderCommentGrid(containerEl, style) {
+    const wrap = containerEl.createDiv("mdann-grid-wrap");
+    const table = wrap.createEl("table", { cls: "mdann-grid-table" });
+    const thead = table.createEl("thead");
+    const r1 = thead.createEl("tr");
+    r1.createEl("th", { text: "Light", attr: { colspan: "2" } });
+    r1.createEl("th", { text: "Dark", attr: { colspan: "2" }, cls: "mdann-grid-sep" });
+    r1.createEl("th", { text: "Example", attr: { rowspan: "2" }, cls: "mdann-grid-sep" });
+    const r2 = thead.createEl("tr");
+    for (let i = 0; i < 4; i++) {
+      r2.createEl("th", {
+        text: i % 2 === 0 ? "Fr" : "Bg",
+        cls: i > 0 && i % 2 === 0 ? "mdann-grid-sep" : ""
+      });
+    }
+    const tbody = table.createEl("tbody");
+    const tr = tbody.createEl("tr");
+    let exampleTd = null;
+    const refreshExample = () => {
+      if (!exampleTd) return;
+      exampleTd.empty();
+      const theme = this.isDarkTheme() ? "dark" : "light";
+      const part = style[theme];
+      this.appendExampleSpan(exampleTd, "\u{1F4AC} comment", enabledColor2(part.fr), enabledColor2(part.bg), "");
+    };
+    for (const theme of ["light", "dark"]) {
+      for (const field of ["fr", "bg"]) {
+        const td = tr.createEl("td", {
+          cls: theme === "dark" && field === "fr" ? "mdann-grid-sep" : ""
+        });
+        this.renderColorCell(td, style[theme][field], refreshExample);
+      }
+    }
+    exampleTd = tr.createEl("td", { cls: "mdann-grid-example mdann-grid-sep" });
+    refreshExample();
+  }
+  // ── Shared small controls ────────────────────────────────────────────────
+  renderToggle(containerEl, name, desc, getValue, setValue) {
+    new import_obsidian6.Setting(containerEl).setName(name).setDesc(desc).addToggle(
+      (toggle) => toggle.setValue(getValue()).onChange(async (v) => {
+        setValue(v);
+        await this.saveAndRefresh();
+      })
+    );
+  }
+};
+var ImportCategoriesModal = class extends import_obsidian6.Modal {
+  constructor(app, onImport) {
+    super(app);
+    this.onImport = onImport;
+  }
+  onOpen() {
+    this.contentEl.createEl("h3", { text: "Import categories" });
+    this.contentEl.createEl("p", {
+      text: "Paste the JSON copied by the export button in the other vault.",
+      cls: "setting-item-description"
+    });
+    const input = this.contentEl.createEl("textarea", {
+      cls: "mdann-import-input",
+      attr: { rows: "10", placeholder: '{ "version": 1, "categoryStyles": { \u2026 } }', spellcheck: "false" }
+    });
+    const error = this.contentEl.createEl("p", { cls: "mdann-import-error" });
+    const run = (mode) => {
+      const message = this.onImport(input.value, mode);
+      if (message === null) {
+        this.close();
+        return;
+      }
+      error.setText(message);
+    };
+    const buttonRow = this.contentEl.createDiv("mdann-confirm-buttons");
+    const cancelBtn = buttonRow.createEl("button", { text: "Cancel" });
+    cancelBtn.addEventListener("click", () => this.close());
+    const replaceBtn = buttonRow.createEl("button", { text: "Replace all", cls: "mod-warning" });
+    replaceBtn.addEventListener("click", () => {
+      new ConfirmModal(
+        this.app,
+        "Replace every category in this vault with the imported ones? Annotations using a category that is not in the payload will fall back to the first enabled category until you reassign them.",
+        () => run("replace"),
+        "Replace all"
+      ).open();
+    });
+    const mergeBtn = buttonRow.createEl("button", { text: "Merge", cls: "mod-cta" });
+    mergeBtn.addEventListener("click", () => run("merge"));
+    input.focus();
+  }
+  onClose() {
+    this.contentEl.empty();
+  }
+};
+var ConfirmModal = class extends import_obsidian6.Modal {
+  constructor(app, message, onConfirm, confirmText = "Delete") {
+    super(app);
+    this.message = message;
+    this.onConfirm = onConfirm;
+    this.confirmText = confirmText;
+  }
+  onOpen() {
+    this.contentEl.createEl("p", { text: this.message });
+    const buttonRow = this.contentEl.createDiv("mdann-confirm-buttons");
+    const cancelBtn = buttonRow.createEl("button", { text: "Cancel" });
+    cancelBtn.addEventListener("click", () => this.close());
+    const confirmBtn = buttonRow.createEl("button", { text: this.confirmText, cls: "mod-warning" });
+    confirmBtn.addEventListener("click", () => {
+      this.onConfirm();
+      this.close();
+    });
+  }
+  onClose() {
+    this.contentEl.empty();
+  }
+};
+
+// src/state.ts
+function stateDescribes(state, doc) {
+  const block = state.blockRange;
+  if (block !== null && state.body.length === doc.length && state.body.length > block.end) {
+    return doc.slice(0, block.start) === state.body.slice(0, block.start) && doc.slice(block.end) === state.body.slice(block.end);
+  }
+  return doc.slice(0, state.body.length) === state.body;
+}
+
+// src/ui/categorySuggest.ts
+var import_obsidian7 = require("obsidian");
+var CategorySuggestModal = class extends import_obsidian7.FuzzySuggestModal {
+  constructor(app, names, onChoose) {
+    super(app);
+    this.names = names;
+    this.onChoose = onChoose;
+    this.setPlaceholder("Choose a category");
+  }
+  getItems() {
+    return this.names;
+  }
+  getItemText(name) {
+    return name;
+  }
+  onChooseItem(name) {
+    this.onChoose(name);
+  }
+};
+
 // src/main.ts
 var WRITE_DEBOUNCE_MS = 500;
 var DISK_REFRESH_DEBOUNCE_MS = 400;
-var SYNC_DEBOUNCE_MS = 150;
-var TEXT_FLASH_MS = 1200;
 var ORPHAN_PROMPT_DELAY_MS = 4e3;
 var ORPHAN_NOTICE_MS = 2e4;
 var READING_GUTTER_DEBOUNCE_MS = 60;
 var TOOLBAR_HIGHLIGHT_DELAY_MS = 50;
 var EXCERPT_LENGTH = 48;
-function excerpt2(text) {
-  const flat = text.replace(/\s+/g, " ").trim();
-  if (flat.length <= EXCERPT_LENGTH) return flat;
-  const cut = flat.slice(0, EXCERPT_LENGTH);
-  const space = cut.lastIndexOf(" ");
-  return (space > EXCERPT_LENGTH / 2 ? cut.slice(0, space) : cut) + "\u2026";
-}
-var TOGGLE_RIGHT_SIDEBAR_COMMAND_ID = "app:toggle-right-sidebar";
-var MdAnnotationPlugin = class extends import_obsidian6.Plugin {
+var windowScheduler = {
+  set: (fn, ms) => window.setTimeout(fn, ms),
+  clear: (handle) => window.clearTimeout(handle)
+};
+var MdAnnotationPlugin = class extends import_obsidian8.Plugin {
   constructor() {
     super(...arguments);
     this.settings = normalizeSettings(null);
@@ -4017,49 +4642,65 @@ var MdAnnotationPlugin = class extends import_obsidian6.Plugin {
     this.tablePaintGeneration = 0;
     this.editorTimers = /* @__PURE__ */ new Map();
     this.diskTimers = /* @__PURE__ */ new Map();
-    // Orphan prompting state, per file path: which ids were already orphaned
-    // the last time the note resolved (so only a NEW orphan prompts), the ids
-    // waiting out ORPHAN_PROMPT_DELAY_MS, and that path's pending timer.
-    this.orphanedIds = /* @__PURE__ */ new Map();
-    this.pendingOrphans = /* @__PURE__ */ new Map();
-    this.orphanPromptTimers = /* @__PURE__ */ new Map();
+    // Bumped every time a path's state is rebuilt. An async refresh that read
+    // the note before an await compares it afterwards, so an older snapshot
+    // never replaces state a newer one (e.g. an editor resolve) produced.
+    this.stateGen = /* @__PURE__ */ new Map();
+    // Per-path memo of selectors that came out orphaned against an unchanged
+    // body, so re-resolving after every block write skips the fuzzy scan.
+    this.resolveCaches = /* @__PURE__ */ new Map();
+    // The note each orphan Notice that is still on screen acts on. Kept as a
+    // mutable holder so a rename while the Notice is up retargets its Delete.
+    this.orphanNoticeTargets = /* @__PURE__ */ new Set();
     this.changeListeners = /* @__PURE__ */ new Set();
-    // A one-shot request the sidebar consumes on its next render: scroll to
-    // (and optionally flash/focus) the entry for `id`.
-    this.pendingReveal = null;
     // Paths whose already-rendered Reading view has been re-rendered once after
     // annotations first loaded (fixes formatting not appearing until a toggle).
     this.initialRendered = /* @__PURE__ */ new Set();
-    this.syncTimer = null;
     // Category names that currently have a generated "Apply - <name>" command,
     // so syncCategoryCommands can diff against settings and add/remove as they
     // change.
     this.categoryCommandNames = /* @__PURE__ */ new Set();
-    // The last "Copy selection with annotations": the copied text plus the
-    // annotations covering it. Held in memory only — it is provenance for a
-    // paste in this session, not a document, so it deliberately does not
-    // survive a restart (and does not cross into another Obsidian window).
-    this.transfer = null;
   }
   async onload() {
     this.settings = normalizeSettings(await this.loadData());
-    this.api = createApi(this.app.vault, () => Object.keys(this.settings.categoryStyles));
+    this.api = createApi(
+      this.app.vault,
+      () => Object.keys(this.settings.categoryStyles),
+      // Notes the plugin already has parsed answer from its own state,
+      // which includes edits still in the write queue and unsaved editor
+      // text — so a dataview table agrees with the sidebar.
+      (path) => {
+        var _a, _b;
+        return (_b = (_a = this.states.get(path)) == null ? void 0 : _a.annotations) != null ? _b : null;
+      }
+    );
     this.queue = new WriteQueue(
       {
         process: async (path, mutate) => {
-          if (this.applyThroughEditor(path, mutate)) return;
+          if (applyThroughEditors(this.editors, editorViewPath, path, mutate)) return;
           const file = this.app.vault.getFileByPath(path);
-          if (!file) return;
+          if (!file) throw new Error(`note not found: ${path}`);
           await this.app.vault.process(file, mutate);
         }
       },
       WRITE_DEBOUNCE_MS,
-      {
-        set: (fn, ms) => window.setTimeout(fn, ms),
-        clear: (handle) => window.clearTimeout(handle)
-      },
-      (key) => new import_obsidian6.Notice(`MD Annotation: failed to write ${key}`)
+      windowScheduler,
+      (key, error) => {
+        console.error("MD Annotation: write failed", key, error);
+        new import_obsidian8.Notice(`MD Annotation: failed to write ${key}`);
+      }
     );
+    this.orphans = new OrphanTracker(
+      windowScheduler,
+      ORPHAN_PROMPT_DELAY_MS,
+      () => this.settings.promptOnNewOrphan,
+      (path, ids) => this.promptForOrphans(path, ids)
+    );
+    this.nav = new Navigation(this.app, this);
+    this.clipboard = new AnnotationClipboard({
+      readEditorNote: (path, doc) => this.readEditorNote(path, doc),
+      addPlaced: (path, placed) => this.addPlaced(path, placed)
+    });
     this.registerEditorExtension(buildEditorExtension(this));
     this.registerMarkdownPostProcessor(createReadingPostProcessor(this));
     this.registerView(SIDEBAR_VIEW_TYPE, (leaf) => new AnnotationSidebarView(leaf, this));
@@ -4090,13 +4731,13 @@ var MdAnnotationPlugin = class extends import_obsidian6.Plugin {
       callback: () => {
         this.settings.syncTextAndSidebar = !this.settings.syncTextAndSidebar;
         void this.saveSettings();
-        new import_obsidian6.Notice(`Text/sidebar sync ${this.settings.syncTextAndSidebar ? "on" : "off"}`);
+        new import_obsidian8.Notice(`Text/sidebar sync ${this.settings.syncTextAndSidebar ? "on" : "off"}`);
         if (this.settings.syncTextAndSidebar && this.hasSidebar()) {
           const file = this.activeMarkdownFile();
           if (file) {
             const nearest = this.nearestToCursor(file.path);
             if (nearest) {
-              void this.revealInSidebar(file.path, nearest, {
+              void this.nav.revealInSidebar(file.path, nearest, {
                 flash: false,
                 focus: false,
                 activate: false
@@ -4113,7 +4754,7 @@ var MdAnnotationPlugin = class extends import_obsidian6.Plugin {
       callback: () => {
         this.settings.textClickJumpsToSidebar = !this.settings.textClickJumpsToSidebar;
         void this.saveSettings();
-        new import_obsidian6.Notice(
+        new import_obsidian8.Notice(
           `Text click jump to sidebar ${this.settings.textClickJumpsToSidebar ? "on" : "off"}`
         );
       }
@@ -4126,7 +4767,7 @@ var MdAnnotationPlugin = class extends import_obsidian6.Plugin {
       callback: () => {
         this.settings.annotationFormattingEnabled = !this.settings.annotationFormattingEnabled;
         void this.saveSettings();
-        new import_obsidian6.Notice(
+        new import_obsidian8.Notice(
           `Annotation colors ${this.settings.annotationFormattingEnabled ? "shown" : "hidden"}`
         );
       }
@@ -4137,7 +4778,7 @@ var MdAnnotationPlugin = class extends import_obsidian6.Plugin {
       callback: () => {
         this.settings.commentsFormattingEnabled = !this.settings.commentsFormattingEnabled;
         void this.saveSettings();
-        new import_obsidian6.Notice(
+        new import_obsidian8.Notice(
           `Comment colors ${this.settings.commentsFormattingEnabled ? "shown" : "hidden"}`
         );
       }
@@ -4149,7 +4790,7 @@ var MdAnnotationPlugin = class extends import_obsidian6.Plugin {
       callback: () => {
         this.settings.hideAnnotationBlock = !this.settings.hideAnnotationBlock;
         void this.saveSettings();
-        new import_obsidian6.Notice(
+        new import_obsidian8.Notice(
           `Annotation block ${this.settings.hideAnnotationBlock ? "hidden" : "shown"}`
         );
       }
@@ -4161,7 +4802,7 @@ var MdAnnotationPlugin = class extends import_obsidian6.Plugin {
       callback: () => {
         this.settings.bodyEndLineEnabled = !this.settings.bodyEndLineEnabled;
         void this.saveSettings();
-        new import_obsidian6.Notice(
+        new import_obsidian8.Notice(
           `End-of-text line ${this.settings.bodyEndLineEnabled ? "shown" : "hidden"}`
         );
       }
@@ -4173,7 +4814,7 @@ var MdAnnotationPlugin = class extends import_obsidian6.Plugin {
       callback: () => {
         this.settings.gutterAnnotationsEnabled = !this.settings.gutterAnnotationsEnabled;
         void this.saveSettings();
-        new import_obsidian6.Notice(
+        new import_obsidian8.Notice(
           `Annotations in the gutter ${this.settings.gutterAnnotationsEnabled ? "shown" : "hidden"}`
         );
       }
@@ -4185,7 +4826,7 @@ var MdAnnotationPlugin = class extends import_obsidian6.Plugin {
       callback: () => {
         this.settings.gutterCommentsEnabled = !this.settings.gutterCommentsEnabled;
         void this.saveSettings();
-        new import_obsidian6.Notice(
+        new import_obsidian8.Notice(
           `Comments in the gutter ${this.settings.gutterCommentsEnabled ? "shown" : "hidden"}`
         );
       }
@@ -4195,7 +4836,7 @@ var MdAnnotationPlugin = class extends import_obsidian6.Plugin {
       name: "Copy selection with annotations",
       icon: "copy",
       editorCallback: (editor, ctx) => {
-        this.copyWithAnnotations(editor, ctx);
+        this.clipboard.copy(editor, ctx);
       }
     });
     this.addCommand({
@@ -4203,7 +4844,7 @@ var MdAnnotationPlugin = class extends import_obsidian6.Plugin {
       name: "Paste with annotations",
       icon: "clipboard-paste",
       editorCallback: (editor, ctx) => {
-        this.pasteWithAnnotations(editor, ctx);
+        this.clipboard.paste(editor, ctx);
       }
     });
     this.syncCategoryCommands();
@@ -4225,17 +4866,13 @@ var MdAnnotationPlugin = class extends import_obsidian6.Plugin {
     );
     this.registerEvent(
       this.app.vault.on("rename", (file, oldPath) => {
-        const state = this.states.get(oldPath);
-        this.states.delete(oldPath);
-        if (state) this.states.set(file.path, state);
-        this.forgetOrphanTracking(oldPath);
-        this.notifyChange();
+        this.onRename(oldPath, file.path);
       })
     );
     this.registerEvent(
       this.app.vault.on("delete", (file) => {
-        this.states.delete(file.path);
-        this.forgetOrphanTracking(file.path);
+        this.queue.discard(file.path);
+        this.forgetPath(file.path);
         this.notifyChange();
       })
     );
@@ -4274,14 +4911,9 @@ var MdAnnotationPlugin = class extends import_obsidian6.Plugin {
     this.editorTimers.clear();
     for (const timer of this.diskTimers.values()) window.clearTimeout(timer);
     this.diskTimers.clear();
-    for (const timer of this.orphanPromptTimers.values()) window.clearTimeout(timer);
-    this.orphanPromptTimers.clear();
-    this.pendingOrphans.clear();
-    this.orphanedIds.clear();
-    if (this.syncTimer !== null) {
-      window.clearTimeout(this.syncTimer);
-      this.syncTimer = null;
-    }
+    this.orphans.dispose();
+    this.orphanNoticeTargets.clear();
+    this.nav.dispose();
     if (this.readingGutterTimer !== null) {
       window.clearTimeout(this.readingGutterTimer);
       this.readingGutterTimer = null;
@@ -4352,11 +4984,15 @@ var MdAnnotationPlugin = class extends import_obsidian6.Plugin {
     return (_a = this.states.get(path)) != null ? _a : null;
   }
   async ensureFileState(path) {
+    var _a, _b;
     const cached = this.states.get(path);
     if (cached) return cached;
     const file = this.app.vault.getFileByPath(path);
     if (!file || file.extension !== "md") return null;
+    const gen = (_a = this.stateGen.get(path)) != null ? _a : 0;
     const doc = await this.app.vault.cachedRead(file);
+    const fresh = this.states.get(path);
+    if (fresh && ((_b = this.stateGen.get(path)) != null ? _b : 0) !== gen) return fresh;
     const state = this.setStateFromDoc(path, doc);
     this.scheduleInitialPreviewRender(path);
     return state;
@@ -4370,21 +5006,36 @@ var MdAnnotationPlugin = class extends import_obsidian6.Plugin {
     var _a;
     for (const leaf of this.app.workspace.getLeavesOfType("markdown")) {
       const view = leaf.view;
-      if (view instanceof import_obsidian6.MarkdownView && view.getMode() === "preview" && ((_a = view.file) == null ? void 0 : _a.path) === path) {
+      if (view instanceof import_obsidian8.MarkdownView && view.getMode() === "preview" && ((_a = view.file) == null ? void 0 : _a.path) === path) {
         view.previewMode.rerender(true);
       }
     }
   }
   // Parse + resolve one document snapshot, persist self-healed selectors,
   // and cache the result.
-  setStateFromDoc(path, doc) {
+  //
+  // The snapshot is first run through every block edit still waiting in the
+  // write queue for this note. A re-resolve that lands inside the 500 ms
+  // write debounce — typing right after adding a highlight, toggling a
+  // status, or deleting — would otherwise rebuild state from text that does
+  // not contain the change yet, and the edit would visibly revert until the
+  // write landed.
+  setStateFromDoc(path, snapshot) {
+    var _a;
+    const doc = this.queue.hasPending(path) ? this.queue.preview(path, snapshot) : snapshot;
     const parsed = parseDocument(doc);
     if (parsed.legacyCategoryKey) {
       this.queue.request(path, (text) => normalizeBlock(text));
     }
+    let cache = this.resolveCaches.get(path);
+    if (!cache) {
+      cache = new ResolveCache();
+      this.resolveCaches.set(path, cache);
+    }
     const outcomes = resolveSelectors(
-      parsed.body,
-      parsed.annotations.map((a) => ({ id: a.id, selector: a.selector }))
+      parsed.matchBody,
+      parsed.annotations.map((a) => ({ id: a.id, selector: a.selector })),
+      cache
     );
     for (const annotation of parsed.annotations) {
       const outcome = outcomes.get(annotation.id);
@@ -4398,16 +5049,18 @@ var MdAnnotationPlugin = class extends import_obsidian6.Plugin {
       }
     }
     if (this.settings.autoRepairOrphans) {
-      this.repairOrphans(parsed.body, parsed.annotations, outcomes, path);
+      this.repairOrphans(parsed.matchBody, parsed.annotations, outcomes, path);
     }
-    this.trackOrphans(path, parsed.annotations, outcomes);
+    this.orphans.track(path, parsed.annotations, outcomes);
     const state = {
-      body: parsed.body,
+      body: parsed.matchBody,
+      blockRange: parsed.blockRange,
       annotations: parsed.annotations,
       unparseable: parsed.unparseable,
       outcomes
     };
     this.states.set(path, state);
+    this.stateGen.set(path, ((_a = this.stateGen.get(path)) != null ? _a : 0) + 1);
     this.notifyChange();
     return state;
   }
@@ -4420,48 +5073,115 @@ var MdAnnotationPlugin = class extends import_obsidian6.Plugin {
         this.diskTimers.delete(path);
         if (this.hasEditorFor(path)) return;
         void (async () => {
+          var _a, _b;
           const file = this.app.vault.getFileByPath(path);
           if (!file) return;
+          const gen = (_a = this.stateGen.get(path)) != null ? _a : 0;
           const doc = await this.app.vault.cachedRead(file);
+          if (((_b = this.stateGen.get(path)) != null ? _b : 0) !== gen || this.hasEditorFor(path)) return;
           this.setStateFromDoc(path, doc);
         })();
       }, DISK_REFRESH_DEBOUNCE_MS)
     );
   }
-  // Apply one queued block edit through the editor that has `path` open,
-  // returning false when no editing view holds it (the caller then writes to
-  // the vault as before). `this.editors` only ever holds real note editors —
-  // Reading-view-only leaves are absent, and embedded table-cell views are
-  // detached — so falling through is exactly the "nobody is editing this"
-  // case where a disk write is safe.
-  //
-  // Two details keep the edit invisible: only the stretch that actually
-  // changed is replaced (every mutation here rewrites the end-of-file block,
-  // so the diff is a tail edit and the cursor/selection upstream of it never
-  // moves), and the transaction is kept out of the undo history — the user
-  // did not ask for a selector refresh, so ⌘Z must still undo their typing.
-  applyThroughEditor(path, mutate) {
-    for (const view of this.editors) {
-      if (editorViewPath(view) !== path) continue;
-      const current = view.state.doc.toString();
-      const next = mutate(current);
-      if (next === current) return true;
-      let start = 0;
-      const shortest = Math.min(current.length, next.length);
-      while (start < shortest && current[start] === next[start]) start++;
-      let endCurrent = current.length;
-      let endNext = next.length;
-      while (endCurrent > start && endNext > start && current[endCurrent - 1] === next[endNext - 1]) {
-        endCurrent--;
-        endNext--;
-      }
-      view.dispatch({
-        changes: { from: start, to: endCurrent, insert: next.slice(start, endNext) },
-        annotations: import_state2.Transaction.addToHistory.of(false)
-      });
-      return true;
+  // A note (or a folder holding notes) was renamed. Every per-path record
+  // moves with it — above all the write queue: an edit still inside its
+  // debounce window would otherwise fire against the old path and be lost.
+  // Obsidian may report a folder rename once for the folder and again for
+  // each note in it; re-keying is a no-op the second time.
+  onRename(oldPath, newPath) {
+    const moves = [];
+    const prefix = oldPath + "/";
+    const known = /* @__PURE__ */ new Set([
+      ...this.states.keys(),
+      ...this.queue.pendingKeys(),
+      ...this.diskTimers.keys()
+    ]);
+    for (const key of known) {
+      if (key === oldPath) moves.push([key, newPath]);
+      else if (key.startsWith(prefix)) moves.push([key, newPath + key.slice(oldPath.length)]);
     }
-    return false;
+    for (const [from, to] of moves) {
+      this.queue.rename(from, to);
+      const state = this.states.get(from);
+      this.states.delete(from);
+      if (state) this.states.set(to, state);
+      const gen = this.stateGen.get(from);
+      this.stateGen.delete(from);
+      if (gen !== void 0) this.stateGen.set(to, gen);
+      const cache = this.resolveCaches.get(from);
+      this.resolveCaches.delete(from);
+      if (cache) this.resolveCaches.set(to, cache);
+      if (this.initialRendered.delete(from)) this.initialRendered.add(to);
+      const timer = this.diskTimers.get(from);
+      if (timer !== void 0) {
+        window.clearTimeout(timer);
+        this.diskTimers.delete(from);
+        this.scheduleDiskRefresh(to);
+      }
+      this.orphans.rename(from, to);
+      for (const target of this.orphanNoticeTargets) if (target.path === from) target.path = to;
+      this.nav.renamePath(from, to);
+    }
+    this.notifyChange();
+  }
+  forgetPath(path) {
+    this.states.delete(path);
+    this.stateGen.delete(path);
+    this.resolveCaches.delete(path);
+    this.initialRendered.delete(path);
+    this.orphans.forget(path);
+  }
+  // The note as `doc` (the editor's current text) reads, resolved — what a
+  // command acting on the selection checks against. The cached state is
+  // reused when it still describes this text; otherwise (an edit the
+  // debounced resolve has not caught up with) it is resolved afresh.
+  readEditorNote(path, doc) {
+    var _a;
+    const parsed = parseDocument(this.queue.hasPending(path) ? this.queue.preview(path, doc) : doc);
+    const state = this.states.get(path);
+    if (state && state.body === parsed.matchBody) {
+      return {
+        body: state.body,
+        blockRange: parsed.blockRange,
+        annotations: state.annotations,
+        outcomes: state.outcomes
+      };
+    }
+    const outcomes = resolveSelectors(
+      parsed.matchBody,
+      parsed.annotations.map((a) => ({ id: a.id, selector: a.selector })),
+      (_a = this.resolveCaches.get(path)) != null ? _a : null
+    );
+    return {
+      body: parsed.matchBody,
+      blockRange: parsed.blockRange,
+      annotations: parsed.annotations,
+      outcomes
+    };
+  }
+  // Queue new annotations and show them straight away at the ranges they
+  // were created at, rather than after the next re-resolve.
+  addPlaced(path, placed) {
+    if (placed.length === 0) return;
+    const annotations = placed.map((p) => p.annotation);
+    this.queue.request(path, (text) => annotations.reduce((acc, a) => upsertAnnotation(acc, a), text));
+    const state = this.states.get(path);
+    if (state) {
+      for (const { annotation, start, end } of placed) {
+        state.annotations.push(annotation);
+        state.outcomes.set(annotation.id, {
+          status: "matched",
+          start,
+          end,
+          confidence: 1,
+          refreshedSelector: null
+        });
+      }
+      this.decorateAllFor(path);
+      this.rerenderPreviewsForPath(path);
+    }
+    this.notifyChange();
   }
   // ── Editor attachment (called by the CodeMirror ViewPlugin) ──────────────
   attachEditor(view) {
@@ -4540,7 +5260,7 @@ var MdAnnotationPlugin = class extends import_obsidian6.Plugin {
     if (path === null) return false;
     const state = this.states.get(path);
     if (!state || !view.contentDOM.querySelector(".cm-table-widget")) return false;
-    if (view.state.doc.sliceString(0, state.body.length) !== state.body) return false;
+    if (!stateDescribes(state, view.state.doc.toString())) return false;
     return paintLivePreviewTables(
       view.contentDOM,
       (el) => {
@@ -4564,7 +5284,7 @@ var MdAnnotationPlugin = class extends import_obsidian6.Plugin {
   rerenderPreviews() {
     for (const leaf of this.app.workspace.getLeavesOfType("markdown")) {
       const view = leaf.view;
-      if (view instanceof import_obsidian6.MarkdownView && view.getMode() === "preview") {
+      if (view instanceof import_obsidian8.MarkdownView && view.getMode() === "preview") {
         view.previewMode.rerender(true);
       }
     }
@@ -4590,7 +5310,7 @@ var MdAnnotationPlugin = class extends import_obsidian6.Plugin {
     const live = /* @__PURE__ */ new Set();
     for (const leaf of this.app.workspace.getLeavesOfType("markdown")) {
       const view = leaf.view;
-      if (!(view instanceof import_obsidian6.MarkdownView) || view.getMode() !== "preview") continue;
+      if (!(view instanceof import_obsidian8.MarkdownView) || view.getMode() !== "preview") continue;
       const path = (_a = view.file) == null ? void 0 : _a.path;
       if (path === void 0) continue;
       const state = this.states.get(path);
@@ -4626,7 +5346,7 @@ var MdAnnotationPlugin = class extends import_obsidian6.Plugin {
     const names = usableCategoryNames(this.settings);
     const first = names[0];
     if (names.length === 0) {
-      new import_obsidian6.Notice("No annotation categories are enabled \u2014 check the plugin settings");
+      new import_obsidian8.Notice("No annotation categories are enabled \u2014 check the plugin settings");
       return;
     }
     if (names.length === 1 && first !== void 0) {
@@ -4644,142 +5364,44 @@ var MdAnnotationPlugin = class extends import_obsidian6.Plugin {
     const from = editor.posToOffset(editor.getCursor("from"));
     const to = editor.posToOffset(editor.getCursor("to"));
     if (from === to && type !== "comment") {
-      new import_obsidian6.Notice("Select some text to annotate");
+      new import_obsidian8.Notice("Select some text to annotate");
       return;
     }
-    const doc = editor.getValue();
-    const { body } = parseDocument(doc);
-    if (to > body.length) {
-      new import_obsidian6.Notice("The annotation block itself cannot be annotated");
+    const note = this.readEditorNote(path, editor.getValue());
+    if (to > note.body.length || touchesBlock(note.blockRange, from, to)) {
+      new import_obsidian8.Notice("The annotation block itself cannot be annotated");
       return;
     }
-    const selector = captureSelector(body, from, to);
+    if (findConflictingAnnotation(note.annotations, note.outcomes, from, to)) {
+      new import_obsidian8.Notice(
+        from === to ? "A comment cannot be placed inside an existing annotation" : "The selection overlaps an existing annotation \u2014 select text outside it"
+      );
+      return;
+    }
+    const selector = captureSelector(note.body, from, to);
     if (from === to && selector.prefix === "" && selector.suffix === "") {
-      new import_obsidian6.Notice("Cannot anchor a comment in an empty note");
+      new import_obsidian8.Notice("Cannot anchor a comment in an empty note");
       return;
     }
+    const nowMs = Date.now();
+    const [id] = generateUniqueIds(
+      1,
+      nowMs,
+      Math.random,
+      new Set(note.annotations.map((a) => a.id))
+    );
+    if (id === void 0) return;
     const annotation = createAnnotation({
-      id: generateAnnotationId(Date.now(), Math.random()),
+      id,
       type,
       category: categoryName,
       selector,
       comment: "",
       author: this.settings.author,
-      nowMs: Date.now()
+      nowMs
     });
-    this.queue.request(path, (text) => upsertAnnotation(text, annotation));
-    const state = this.states.get(path);
-    if (state) {
-      state.annotations.push(annotation);
-      state.outcomes.set(annotation.id, {
-        status: "matched",
-        start: from,
-        end: to,
-        confidence: 1,
-        refreshedSelector: null
-      });
-      this.decorateAllFor(path);
-      this.rerenderPreviewsForPath(path);
-    }
-    this.notifyChange();
+    this.addPlaced(path, [{ annotation, start: from, end: to }]);
     if (type === "comment") void this.activateSidebar();
-  }
-  // ── Copy / paste with annotations ────────────────────────────────────────
-  // Stashes the selected text together with every annotation covering it, and
-  // puts the plain text on the system clipboard so an ordinary Ctrl+V still
-  // does the obvious thing.
-  copyWithAnnotations(editor, ctx) {
-    var _a, _b;
-    const path = (_a = ctx.file) == null ? void 0 : _a.path;
-    if (path === void 0) return;
-    const from = editor.posToOffset(editor.getCursor("from"));
-    const to = editor.posToOffset(editor.getCursor("to"));
-    if (from === to) {
-      new import_obsidian6.Notice("Select some text to copy");
-      return;
-    }
-    const { body } = parseDocument(editor.getValue());
-    if (to > body.length) {
-      new import_obsidian6.Notice("The annotation block itself cannot be copied with annotations");
-      return;
-    }
-    const transfer = buildTransfer(body, this.placedAnnotations(path), from, to);
-    this.transfer = transfer;
-    void ((_b = navigator.clipboard) == null ? void 0 : _b.writeText(transfer.text).catch(() => void 0));
-    const n = transfer.annotations.length;
-    new import_obsidian6.Notice(
-      n === 0 ? "Copied \u2014 no annotations in the selection" : `Copied with ${n} annotation${n === 1 ? "" : "s"}`
-    );
-  }
-  // Inserts the stashed text at the cursor and writes its annotations into the
-  // destination note, re-anchored against the text as it now reads there.
-  pasteWithAnnotations(editor, ctx) {
-    var _a;
-    const path = (_a = ctx.file) == null ? void 0 : _a.path;
-    if (path === void 0) return;
-    const transfer = this.transfer;
-    if (!transfer) {
-      new import_obsidian6.Notice('Nothing copied yet \u2014 run "Copy selection with annotations" first');
-      return;
-    }
-    const from = editor.posToOffset(editor.getCursor("from"));
-    const to = editor.posToOffset(editor.getCursor("to"));
-    const { body } = parseDocument(editor.getValue());
-    if (to > body.length) {
-      new import_obsidian6.Notice("Cannot paste into the annotation block");
-      return;
-    }
-    editor.replaceSelection(transfer.text);
-    const newBody = parseDocument(editor.getValue()).body;
-    const nowMs = Date.now();
-    const annotations = transferToAnnotations(transfer, {
-      body: newBody,
-      insertOffset: from,
-      ids: transfer.annotations.map(() => generateAnnotationId(nowMs, Math.random())),
-      nowIso: formatTimestamp(nowMs)
-    });
-    if (annotations.length > 0) {
-      this.queue.request(
-        path,
-        (text) => annotations.reduce((acc, a) => upsertAnnotation(acc, a), text)
-      );
-      const state = this.states.get(path);
-      if (state) {
-        for (const [i, a] of annotations.entries()) {
-          const carried = transfer.annotations[i];
-          if (!carried) continue;
-          state.annotations.push(a);
-          state.outcomes.set(a.id, {
-            status: "matched",
-            start: from + carried.start,
-            end: from + carried.end,
-            confidence: 1,
-            refreshedSelector: null
-          });
-        }
-        this.decorateAllFor(path);
-        this.rerenderPreviewsForPath(path);
-      }
-      this.notifyChange();
-    }
-    const n = annotations.length;
-    new import_obsidian6.Notice(
-      n === 0 ? "Pasted \u2014 no annotations travelled with the text" : `Pasted with ${n} annotation${n === 1 ? "" : "s"}`
-    );
-  }
-  // Every annotation in `path` that currently resolves to a range, paired with
-  // that range. Orphans have no place in the text to copy from, so they are
-  // left behind.
-  placedAnnotations(path) {
-    const state = this.states.get(path);
-    if (!state) return [];
-    const placed = [];
-    for (const annotation of state.annotations) {
-      const outcome = state.outcomes.get(annotation.id);
-      if ((outcome == null ? void 0 : outcome.status) !== "matched") continue;
-      placed.push({ annotation, start: outcome.start, end: outcome.end });
-    }
-    return placed;
   }
   setComment(path, id, comment) {
     this.patchAnnotation(path, id, { comment, dateModified: formatTimestamp(Date.now()) });
@@ -4830,7 +5452,7 @@ var MdAnnotationPlugin = class extends import_obsidian6.Plugin {
       }
     }
     if (fileCount > 0) {
-      new import_obsidian6.Notice(
+      new import_obsidian8.Notice(
         `MD Annotation: renamed category in ${fileCount} note${fileCount === 1 ? "" : "s"}`
       );
       this.notifyChange();
@@ -4845,8 +5467,7 @@ var MdAnnotationPlugin = class extends import_obsidian6.Plugin {
   repairOrphans(body, annotations, outcomes, path) {
     let repaired = 0;
     for (const annotation of annotations) {
-      const outcome = outcomes.get(annotation.id);
-      if (outcome && outcome.status !== "orphaned") continue;
+      if (!isOrphaned(outcomes.get(annotation.id))) continue;
       const result = repairSelector(body, annotation.selector);
       if (result.status !== "matched") continue;
       const selector = captureSelector(body, result.start, result.end);
@@ -4863,73 +5484,30 @@ var MdAnnotationPlugin = class extends import_obsidian6.Plugin {
     return repaired;
   }
   // ── Orphan prompting ─────────────────────────────────────────────────────
-  // Called on every resolution of `path`. Diffs today's orphans against the
-  // last set to find the ones that JUST broke, and starts (or extends) the
-  // settle timer for them. An annotation that comes back before the timer
-  // fires is dropped from the pending set, so ordinary editing is silent.
-  trackOrphans(path, annotations, outcomes) {
-    var _a;
-    const nowOrphaned = /* @__PURE__ */ new Set();
-    for (const annotation of annotations) {
-      const outcome = outcomes.get(annotation.id);
-      if (!outcome || outcome.status === "orphaned") nowOrphaned.add(annotation.id);
-    }
-    const previously = this.orphanedIds.get(path);
-    this.orphanedIds.set(path, nowOrphaned);
-    if (!this.settings.promptOnNewOrphan) return;
-    if (previously === void 0) return;
-    const pending = (_a = this.pendingOrphans.get(path)) != null ? _a : /* @__PURE__ */ new Set();
-    for (const id of [...pending]) {
-      if (!nowOrphaned.has(id)) pending.delete(id);
-    }
-    for (const id of nowOrphaned) {
-      if (!previously.has(id)) pending.add(id);
-    }
-    if (pending.size === 0) {
-      this.pendingOrphans.delete(path);
-      this.clearOrphanTimer(path);
-      return;
-    }
-    this.pendingOrphans.set(path, pending);
-    this.clearOrphanTimer(path);
-    this.orphanPromptTimers.set(
-      path,
-      window.setTimeout(() => {
-        this.orphanPromptTimers.delete(path);
-        this.promptForOrphans(path);
-      }, ORPHAN_PROMPT_DELAY_MS)
-    );
-  }
-  clearOrphanTimer(path) {
-    const timer = this.orphanPromptTimers.get(path);
-    if (timer !== void 0) {
-      window.clearTimeout(timer);
-      this.orphanPromptTimers.delete(path);
-    }
-  }
-  forgetOrphanTracking(path) {
-    this.clearOrphanTimer(path);
-    this.pendingOrphans.delete(path);
-    this.orphanedIds.delete(path);
+  // Ids that are still orphaned annotations of `path` right now. Both the
+  // prompt and its Delete button re-check through this: the note may have
+  // changed (an undo re-matched the text) since the ids were collected.
+  stillOrphaned(path, ids) {
+    const state = this.states.get(path);
+    if (!state) return [];
+    const current = new Set(orphanIds(state.annotations, state.outcomes));
+    return ids.filter((id) => current.has(id));
   }
   // One Notice per settled batch, naming a single orphan by its text or
-  // counting several. Its Delete button removes exactly the ids in the batch;
-  // letting the Notice expire keeps them, still listed in the sidebar.
-  promptForOrphans(path) {
+  // counting several. Its Delete button removes exactly the ids in the batch
+  // that are STILL orphaned when it is clicked; letting the Notice expire
+  // keeps them, still listed in the sidebar.
+  promptForOrphans(path, pending) {
     var _a;
-    const pending = this.pendingOrphans.get(path);
-    this.pendingOrphans.delete(path);
-    if (!pending || pending.size === 0) return;
-    const state = this.states.get(path);
-    if (!state) return;
-    const ids = [...pending].filter((id) => {
-      const outcome = state.outcomes.get(id);
-      return state.annotations.some((a) => a.id === id) && (!outcome || outcome.status === "orphaned");
-    });
+    const ids = this.stillOrphaned(path, pending);
     if (ids.length === 0) return;
-    const first = state.annotations.find((a) => a.id === ids[0]);
+    const state = this.states.get(path);
+    const first = state == null ? void 0 : state.annotations.find((a) => a.id === ids[0]);
     const quote = (_a = first == null ? void 0 : first.selector.exact) != null ? _a : "";
-    const label = ids.length > 1 ? `${ids.length} annotations no longer match any text in this note` : quote === "" ? "A comment marker no longer matches anywhere in this note" : `Annotation "${excerpt2(quote)}" no longer matches any text in this note`;
+    const label = ids.length > 1 ? `${ids.length} annotations no longer match any text in this note` : quote === "" ? "A comment marker no longer matches anywhere in this note" : `Annotation "${excerpt(quote, EXCERPT_LENGTH)}" no longer matches any text in this note`;
+    const target = { path };
+    this.orphanNoticeTargets.add(target);
+    window.setTimeout(() => this.orphanNoticeTargets.delete(target), ORPHAN_NOTICE_MS);
     const frag = activeDocument.createDocumentFragment();
     frag.createDiv({ text: `MD Annotation: ${label}`, cls: "mdann-notice-text" });
     const row = frag.createDiv({ cls: "mdann-notice-buttons" });
@@ -4938,14 +5516,20 @@ var MdAnnotationPlugin = class extends import_obsidian6.Plugin {
       cls: "mod-warning"
     });
     del.addEventListener("click", () => {
-      this.deleteAnnotations(path, ids);
-      new import_obsidian6.Notice(
-        `MD Annotation: deleted ${ids.length} orphaned annotation${ids.length === 1 ? "" : "s"}`
+      this.orphanNoticeTargets.delete(target);
+      const live = this.stillOrphaned(target.path, ids);
+      if (live.length === 0) {
+        new import_obsidian8.Notice("MD Annotation: nothing to delete \u2014 those annotations match again");
+        return;
+      }
+      this.deleteAnnotations(target.path, live);
+      new import_obsidian8.Notice(
+        `MD Annotation: deleted ${live.length} orphaned annotation${live.length === 1 ? "" : "s"}`
       );
     });
     const keep = row.createEl("button", { text: "Keep" });
     keep.setAttribute("aria-label", "Leave it in the sidebar to re-anchor later");
-    new import_obsidian6.Notice(frag, ORPHAN_NOTICE_MS);
+    new import_obsidian8.Notice(frag, ORPHAN_NOTICE_MS);
     void keep;
   }
   // ── Bulk deletion ────────────────────────────────────────────────────────
@@ -4966,8 +5550,7 @@ var MdAnnotationPlugin = class extends import_obsidian6.Plugin {
       this.rerenderPreviewsForPath(path);
       this.notifyChange();
     }
-    const tracked = this.orphanedIds.get(path);
-    if (tracked) for (const id of drop) tracked.delete(id);
+    this.orphans.drop(path, drop);
     return removed;
   }
   // How many orphans the note currently holds, for the sidebar's delete
@@ -4975,20 +5558,13 @@ var MdAnnotationPlugin = class extends import_obsidian6.Plugin {
   orphanCount(path) {
     const state = this.states.get(path);
     if (!state) return 0;
-    return state.annotations.filter((a) => {
-      const outcome = state.outcomes.get(a.id);
-      return !outcome || outcome.status === "orphaned";
-    }).length;
+    return orphanIds(state.annotations, state.outcomes).length;
   }
   // Sidebar "Delete all orphans" button.
   deleteOrphansInNote(path) {
     const state = this.states.get(path);
     if (!state) return 0;
-    const ids = state.annotations.filter((a) => {
-      const outcome = state.outcomes.get(a.id);
-      return !outcome || outcome.status === "orphaned";
-    }).map((a) => a.id);
-    return this.deleteAnnotations(path, ids);
+    return this.deleteAnnotations(path, orphanIds(state.annotations, state.outcomes));
   }
   // Sidebar "Fix orphans" button: the same pass, on the note already parsed.
   repairOrphansInNote(path) {
@@ -5004,24 +5580,28 @@ var MdAnnotationPlugin = class extends import_obsidian6.Plugin {
   }
   reanchorFromSelection(path, id) {
     var _a;
-    const view = this.app.workspace.getActiveViewOfType(import_obsidian6.MarkdownView);
+    const view = this.app.workspace.getActiveViewOfType(import_obsidian8.MarkdownView);
     if (!view || ((_a = view.file) == null ? void 0 : _a.path) !== path) {
-      new import_obsidian6.Notice("Open the note in an editor and select the new text first");
+      new import_obsidian8.Notice("Open the note in an editor and select the new text first");
       return;
     }
     const editor = view.editor;
     const from = editor.posToOffset(editor.getCursor("from"));
     const to = editor.posToOffset(editor.getCursor("to"));
     if (from === to) {
-      new import_obsidian6.Notice("Select the text to re-anchor this annotation to");
+      new import_obsidian8.Notice("Select the text to re-anchor this annotation to");
       return;
     }
-    const { body } = parseDocument(editor.getValue());
-    if (to > body.length) {
-      new import_obsidian6.Notice("The annotation block itself cannot be annotated");
+    const note = this.readEditorNote(path, editor.getValue());
+    if (to > note.body.length || touchesBlock(note.blockRange, from, to)) {
+      new import_obsidian8.Notice("The annotation block itself cannot be annotated");
       return;
     }
-    const selector = captureSelector(body, from, to);
+    if (findConflictingAnnotation(note.annotations, note.outcomes, from, to, id)) {
+      new import_obsidian8.Notice("The selection overlaps an existing annotation \u2014 select text outside it");
+      return;
+    }
+    const selector = captureSelector(note.body, from, to);
     this.patchAnnotation(path, id, { selector, dateModified: formatTimestamp(Date.now()) });
     const state = this.states.get(path);
     if (state) {
@@ -5067,130 +5647,36 @@ var MdAnnotationPlugin = class extends import_obsidian6.Plugin {
       this.notifyChange();
     }
   }
-  // ── Navigation & sidebar ─────────────────────────────────────────────────
-  // Sidebar entry → the annotation in the note. Governed by the General-tab
-  // "Sidebar click jumps to text" toggle.
-  async jumpToAnnotation(path, id) {
-    var _a, _b;
-    if (!this.settings.sidebarClickJumpsToText) return;
-    const state = this.states.get(path);
-    const outcome = state == null ? void 0 : state.outcomes.get(id);
-    if (!outcome || outcome.status !== "matched") return;
-    let view = this.app.workspace.getActiveViewOfType(import_obsidian6.MarkdownView);
-    if (!view || ((_a = view.file) == null ? void 0 : _a.path) !== path) {
-      await this.app.workspace.openLinkText(path, "", false);
-      view = this.app.workspace.getActiveViewOfType(import_obsidian6.MarkdownView);
-    }
-    if (!view || ((_b = view.file) == null ? void 0 : _b.path) !== path) return;
-    const editor = view.editor;
-    const from = editor.offsetToPos(outcome.start);
-    const to = editor.offsetToPos(outcome.end);
-    editor.setSelection(from, to);
-    editor.scrollIntoView({ from, to }, true);
-    this.flashAnnotationInText(id);
+  // ── Navigation & sidebar (see navigation.ts) ─────────────────────────────
+  jumpToAnnotation(path, id) {
+    return this.nav.jumpToAnnotation(path, id);
   }
-  // ── Text ⇄ sidebar reveal / sync ─────────────────────────────────────────
-  // Called when annotated text or a comment marker is clicked in the editor or
-  // Reading view: open the sidebar, scroll to the entry, flash it, and focus
-  // its comment box (Update001 "jump the cursor to the Comment text box").
-  // Governed by the General-tab "Text click jumps to sidebar" toggle.
   revealAnnotation(path, id) {
-    if (!this.settings.textClickJumpsToSidebar) return;
-    void this.revealInSidebar(path, id, { flash: true, focus: true, activate: true });
+    this.nav.revealAnnotation(path, id);
   }
-  // A gutter card was clicked: scroll the sidebar to the same entry, but only
-  // when it is already open. Opening it would move panes around underneath
-  // the click, and focusing its comment box would steal the caret from the
-  // card the user just clicked into — so this reveals without doing either.
   revealFromGutter(path, id) {
-    if (!this.hasSidebar()) return;
-    void this.revealInSidebar(path, id, { flash: true, focus: false, activate: false });
+    this.nav.revealFromGutter(path, id);
   }
-  // Cursor moved in an editor — when sync is on and the sidebar is open, scroll
-  // it to the nearest entry.
   onEditorSelectionChange(view) {
-    if (!this.settings.syncTextAndSidebar) return;
-    const path = editorViewPath(view);
-    if (path === null || !this.hasSidebar()) return;
-    const offset = view.state.selection.main.head;
-    if (this.syncTimer !== null) window.clearTimeout(this.syncTimer);
-    this.syncTimer = window.setTimeout(() => {
-      this.syncTimer = null;
-      const state = this.states.get(path);
-      if (!state) return;
-      const id = nearestAnnotationId(state.annotations, state.outcomes, offset);
-      if (id) void this.revealInSidebar(path, id, { flash: false, focus: false, activate: false });
-    }, SYNC_DEBOUNCE_MS);
+    this.nav.onEditorSelectionChange(view);
   }
-  // The matched entry nearest the active editor's cursor (used to scroll the
-  // sidebar on open and when sync is switched on).
   nearestToCursor(path) {
-    var _a;
-    const state = this.states.get(path);
-    if (!state) return null;
-    let offset = 0;
-    const view = this.app.workspace.getActiveViewOfType(import_obsidian6.MarkdownView);
-    if (view && ((_a = view.file) == null ? void 0 : _a.path) === path) {
-      offset = view.editor.posToOffset(view.editor.getCursor("head"));
-    }
-    return nearestAnnotationId(state.annotations, state.outcomes, offset);
-  }
-  async revealInSidebar(path, id, opts) {
-    this.pendingReveal = { path, id, flash: opts.flash, focus: opts.focus };
-    if (opts.activate) await this.activateSidebar();
-    this.notifyChange();
+    return this.nav.nearestToCursor(path);
   }
   consumePendingReveal(path) {
-    const reveal = this.pendingReveal;
-    if (reveal && reveal.path === path) {
-      this.pendingReveal = null;
-      return { id: reveal.id, flash: reveal.flash, focus: reveal.focus };
-    }
-    return null;
+    return this.nav.consumePendingReveal(path);
+  }
+  flashAnnotationInText(id) {
+    this.nav.flashAnnotationInText(id);
+  }
+  activateSidebar() {
+    return this.nav.activateSidebar();
+  }
+  toggleSidebar() {
+    return this.nav.toggleSidebar();
   }
   hasSidebar() {
-    return this.app.workspace.getLeavesOfType(SIDEBAR_VIEW_TYPE).length > 0;
-  }
-  // Briefly highlight every rendered occurrence of an annotation in the note
-  // (Update001 "Flash … Comment icon … when SB entry is active"). Public so the
-  // sidebar can also fire it when you click into an entry's Note field
-  // (Update003) — the flash points out where that entry lives in the text.
-  flashAnnotationInText(id) {
-    const selector = `[data-mdann-id="${CSS.escape(id)}"]`;
-    this.app.workspace.iterateAllLeaves((leaf) => {
-      for (const el of Array.from(leaf.view.containerEl.querySelectorAll(selector))) {
-        const node = el;
-        node.addClass("mdann-flash-text");
-        window.setTimeout(() => node.removeClass("mdann-flash-text"), TEXT_FLASH_MS);
-      }
-    });
-  }
-  async activateSidebar() {
-    const existing = this.app.workspace.getLeavesOfType(SIDEBAR_VIEW_TYPE)[0];
-    if (existing) {
-      await this.app.workspace.revealLeaf(existing);
-      return;
-    }
-    const leaf = this.app.workspace.getRightLeaf(false);
-    if (!leaf) return;
-    await leaf.setViewState({ type: SIDEBAR_VIEW_TYPE, active: true });
-    await this.app.workspace.revealLeaf(leaf);
-  }
-  // Ribbon icon / command entry point: closes the sidebar if it's the
-  // front-most tab in an expanded right split, otherwise reveals it (same
-  // as activateSidebar). Other call sites (new comment, explicit reveal
-  // from the note) always want a reveal and must keep calling
-  // activateSidebar directly — they must never toggle the sidebar shut.
-  async toggleSidebar() {
-    const existing = this.app.workspace.getLeavesOfType(SIDEBAR_VIEW_TYPE)[0];
-    const visible = existing !== void 0 && !this.app.workspace.rightSplit.collapsed && existing.view.containerEl.offsetParent !== null;
-    if (visible) {
-      this.app.commands.executeCommandById(
-        TOGGLE_RIGHT_SIDEBAR_COMMAND_ID
-      );
-      return;
-    }
-    await this.activateSidebar();
+    return this.nav.hasSidebar();
   }
   activeMarkdownFile() {
     const file = this.app.workspace.getActiveFile();

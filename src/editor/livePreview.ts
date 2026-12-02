@@ -12,7 +12,7 @@ import { StateEffect, StateField } from '@codemirror/state';
 import type { Range } from '@codemirror/state';
 import type { Extension } from '@codemirror/state';
 import { Decoration, EditorView, ViewPlugin, WidgetType } from '@codemirror/view';
-import type { DecorationSet } from '@codemirror/view';
+import type { DecorationSet, ViewUpdate } from '@codemirror/view';
 import { editorInfoField, setIcon } from 'obsidian';
 
 import { findBlockRange } from '../core/block';
@@ -22,6 +22,7 @@ import { numberComments } from '../core/ordering';
 import type { MdAnnotationSettings } from '../core/settings';
 import {
 	BODY_END_LINE_CLASS,
+	HIGHLIGHT_STYLE_PROPS,
 	WIDGET_HL_CLASS,
 	bodyEndLineColor,
 	highlightClasses,
@@ -178,9 +179,13 @@ export function buildEditorExtension(host: EditorHost): Extension {
 			// version, so the paint still happens if the hook above is never
 			// called. Repainting is idempotent, so doing both is only wasted
 			// work, never wrong.
-			update(update: { view: EditorView }): void {
+			update(update: ViewUpdate): void {
 				const view = update.view;
 				if (isEmbeddedEditorView(view)) return;
+				// A pure caret/selection move or focus change redraws no widget
+				// and changes no decoration, so there is nothing to repaint —
+				// and this runs on every arrow key.
+				if (!widgetRepaintNeeded(update)) return;
 				view.requestMeasure({
 					read: () => null,
 					write: () => {
@@ -198,6 +203,18 @@ export function buildEditorExtension(host: EditorHost): Extension {
 		},
 	);
 	return [annotationDecoField, watcher, clickReveal, widgetPainter];
+}
+
+// Whether an update can have changed which widgets exist, where they sit, or
+// which highlight covers them.
+export function widgetRepaintNeeded(update: {
+	docChanged: boolean;
+	viewportChanged: boolean;
+	geometryChanged: boolean;
+	transactions: ReadonlyArray<{ effects: ReadonlyArray<{ is(type: unknown): boolean }> }>;
+}): boolean {
+	if (update.docChanged || update.viewportChanged || update.geometryChanged) return true;
+	return update.transactions.some((tr) => tr.effects.some((e) => e.is(setAnnotationDecorations)));
 }
 
 function addsTable(mutation: MutationRecord): boolean {
@@ -220,15 +237,6 @@ function addsTable(mutation: MutationRecord): boolean {
 // mutations whose nearest tile is a widget (`readMutation` returns null for
 // them), so touching this DOM cannot feed back into the editor.
 
-// Properties set on a painted widget, removed again when it stops being
-// covered. Kept explicit so nothing else on the foreign element is disturbed.
-const WIDGET_STYLE_PROPS = [
-	'--mdann-light-fg',
-	'--mdann-light-bg',
-	'--mdann-dark-fg',
-	'--mdann-dark-bg',
-	'font-size',
-];
 
 // CodeMirror gives every non-editable widget contentEditable="false"; nothing
 // else inside a line carries it. Our own comment markers are widgets too, and
@@ -248,7 +256,7 @@ function collectWidgetElements(root: Element, out: HTMLElement[]): void {
 function unpaintWidget(el: HTMLElement): void {
 	el.removeClass(WIDGET_HL_CLASS);
 	el.removeAttribute('data-mdann-id');
-	for (const prop of WIDGET_STYLE_PROPS) el.style.removeProperty(prop);
+	for (const prop of HIGHLIGHT_STYLE_PROPS) el.style.removeProperty(prop);
 	if (el.getAttribute('style') === '') el.removeAttribute('style');
 }
 
@@ -299,7 +307,7 @@ function paintWidgetHighlights(view: EditorView): void {
 			const colon = declaration.indexOf(':');
 			if (colon === -1) continue;
 			const prop = declaration.slice(0, colon).trim();
-			if (!WIDGET_STYLE_PROPS.includes(prop)) continue;
+			if (!HIGHLIGHT_STYLE_PROPS.includes(prop)) continue;
 			el.style.setProperty(prop, declaration.slice(colon + 1).trim());
 		}
 	}

@@ -403,13 +403,56 @@ export function repairSelector(text: string, selector: TextQuoteSelector): Match
 	return resolveSelector(text, selector, REPAIR_CONFIDENCE);
 }
 
+// Remembers which selectors came out orphaned against one exact text. An
+// orphan is the expensive case — it falls all the way through to the fuzzy
+// bigram scan — and the plugin re-resolves after every typing pause and every
+// block write, most of which leave the body text unchanged. Keyed by the
+// selector's content, so an edited selector is never served a stale result.
+export class ResolveCache {
+	private text: string | null = null;
+	private orphans = new Map<string, OrphanedMatch>();
+
+	lookup(text: string, selector: TextQuoteSelector): OrphanedMatch | undefined {
+		if (text !== this.text) return undefined;
+		return this.orphans.get(selectorKey(selector));
+	}
+
+	remember(text: string, selector: TextQuoteSelector, result: OrphanedMatch): void {
+		if (text !== this.text) {
+			this.text = text;
+			this.orphans.clear();
+		}
+		this.orphans.set(selectorKey(selector), result);
+	}
+
+	// A new text invalidates everything, even before anything is remembered.
+	begin(text: string): void {
+		if (text === this.text) return;
+		this.text = text;
+		this.orphans.clear();
+	}
+}
+
+function selectorKey(selector: TextQuoteSelector): string {
+	return JSON.stringify([selector.exact, selector.prefix, selector.suffix]);
+}
+
 export function resolveSelectors(
 	text: string,
 	selectors: ReadonlyArray<{ id: string; selector: TextQuoteSelector }>,
+	cache: ResolveCache | null = null,
 ): Map<string, MatchResult> {
+	cache?.begin(text);
 	const out = new Map<string, MatchResult>();
 	for (const { id, selector } of selectors) {
-		out.set(id, resolveSelector(text, selector));
+		const known = cache?.lookup(text, selector);
+		if (known) {
+			out.set(id, known);
+			continue;
+		}
+		const result = resolveSelector(text, selector);
+		if (result.status === 'orphaned') cache?.remember(text, selector, result);
+		out.set(id, result);
 	}
 	return out;
 }

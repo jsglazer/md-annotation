@@ -10,6 +10,7 @@
 import type { MatchResult } from '../core/matcher';
 import type { GutterSide, MdAnnotationSettings } from '../core/settings';
 import { GUTTER_STYLE_PROPS, gutterStyleVars } from '../core/settings';
+import { excerpt } from '../core/text';
 import type { Annotation } from '../core/types';
 
 // Vertical breathing room between two cards that would otherwise overlap.
@@ -122,7 +123,7 @@ export class CardLayers {
 		// A highlight with no note yet echoes its quote as placeholder text, so
 		// the card says what it is about and doubles as the box to type into.
 		const placeholder =
-			annotation.type === 'comment' ? 'Comment…' : excerpt(annotation.selector.exact);
+			annotation.type === 'comment' ? 'Comment…' : (excerpt(annotation.selector.exact, PLACEHOLDER_MAX) || 'Note…');
 		if (card.text.placeholder !== placeholder) card.text.placeholder = placeholder;
 
 		if (this.doc.activeElement !== card.text && card.rendered !== annotation.comment) {
@@ -147,18 +148,28 @@ export class CardLayers {
 		}
 	}
 
-	// Grow one note box to fit its text. This is the one place a write precedes
-	// a read, so callers confine it to their measure phase; it is skipped when
-	// neither the text, the available width, nor the font size has changed —
-	// the font size lives on card.root (font: inherit on the textarea), so it
-	// has to be part of the cache key too, or a size-only settings change
-	// leaves the box stuck at its old height.
-	autoSize(card: Card): void {
-		const key = `${card.text.clientWidth} ${card.root.style.fontSize} ${card.text.value}`;
-		if (card.sizedFor === key) return;
-		card.text.setCssProps({ height: '0px' });
-		card.text.setCssProps({ height: `${card.text.scrollHeight}px` });
-		card.sizedFor = key;
+	// Grow every note box that needs it to fit its text, in batched phases —
+	// all reads, then all collapses, then all scrollHeight reads, then all
+	// final heights — so the browser reflows once for the whole set instead of
+	// once per card. Callers confine this to their measure phase. A card is
+	// skipped when neither its text, the available width, nor the font size
+	// has changed (the font size lives on card.root — font: inherit on the
+	// textarea — so it is part of the cache key, or a size-only settings
+	// change would leave the box stuck at its old height).
+	autoSizeAll(cards: Iterable<Card>): void {
+		const todo: Array<{ card: Card; key: string }> = [];
+		for (const card of cards) {
+			const key = `${card.text.clientWidth} ${card.root.style.fontSize} ${card.text.value}`;
+			if (card.sizedFor !== key) todo.push({ card, key });
+		}
+		if (todo.length === 0) return;
+		for (const { card } of todo) card.text.addClass('mdann-gutter-text-measuring');
+		const heights = todo.map(({ card }) => card.text.scrollHeight);
+		todo.forEach(({ card, key }, i) => {
+			card.text.removeClass('mdann-gutter-text-measuring');
+			card.text.setCssProps({ height: `${heights[i] ?? 0}px` });
+			card.sizedFor = key;
+		});
 	}
 
 	// Cards want to sit level with their anchor; when two would overlap the
@@ -377,11 +388,6 @@ export function activeGutterSides(
 	return { left: active('left'), right: active('right') };
 }
 
-function excerpt(text: string): string {
-	const flat = text.replace(/\s+/g, ' ').trim();
-	if (flat === '') return 'Note…';
-	return flat.length > PLACEHOLDER_MAX ? `${flat.slice(0, PLACEHOLDER_MAX)}…` : flat;
-}
 
 // Card elements are reused, so a property the new format does not set has to be
 // cleared rather than left behind from the old one.

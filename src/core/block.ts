@@ -21,10 +21,31 @@ import { ANNOTATION_KNOWN_KEYS, parseAnnotationValue } from './types';
 export const BLOCK_OPEN = '%%md-annotation';
 export const BLOCK_CLOSE = '%%';
 
+
+// ── Parsing ────────────────────────────────────────────────────────────────
+
+export interface BlockRange {
+	start: number;
+	end: number;
+}
+
 export interface ParsedDocument {
-	// Everything above the block, verbatim (line-based; rejoining bodyLines
-	// with '\n' plus the block reproduces the original document exactly).
+	// Everything above the block, verbatim, plus any text found BELOW the
+	// block (line-based). This is the text a rewrite keeps: composeDocument
+	// puts the block back after it, so tail text moves up above the block on
+	// the next write.
 	body: string;
+	// The text annotations are resolved against, offset-aligned with the
+	// DOCUMENT: identical to `body` in the normal case (block at end-of-file),
+	// and, when text sits below the block, the whole document with the block's
+	// characters blanked to spaces (newlines kept). Every offset into it is
+	// therefore a document offset, so highlights in tail text are drawn where
+	// they really are until the next write relocates that text.
+	matchBody: string;
+	// Where the block sits in the document (start of the %%md-annotation line
+	// to the end of its closing %% line, or end-of-document when unclosed);
+	// null when the document has no block.
+	blockRange: BlockRange | null;
 	annotations: Annotation[];
 	// Raw lines inside the block that failed to parse, verbatim.
 	unparseable: string[];
@@ -34,31 +55,73 @@ export interface ParsedDocument {
 	legacyCategoryKey: boolean;
 }
 
-// ── Parsing ────────────────────────────────────────────────────────────────
-
 function isMarkerLine(line: string, marker: string): boolean {
 	return line.trimEnd() === marker;
 }
 
-export function parseDocument(doc: string): ParsedDocument {
-	const lines = doc.split('\n');
+// Opening/closing line of a fenced code block (``` or ~~~, up to three
+// spaces of indent). Captures the fence run so the close can be checked
+// against the open.
+const FENCE_RE = /^ {0,3}(`{3,}|~{3,})/;
 
-	// Find the LAST opening marker so a stray literal earlier in the body
-	// cannot hijack the real block at the bottom.
+// Indices of lines that sit inside a CLOSED fenced code block (the fence
+// lines included). An unclosed fence is ignored on purpose: treating
+// everything after a stray ``` as code would hide the real block at the
+// bottom of the note, and the next write would then add a second one.
+function fencedLines(lines: ReadonlyArray<string>): Set<number> {
+	const fenced = new Set<number>();
+	let i = 0;
+	while (i < lines.length) {
+		const open = FENCE_RE.exec(lines[i] ?? '');
+		const run = open?.[1];
+		if (run === undefined) {
+			i++;
+			continue;
+		}
+		const ch = run.charAt(0);
+		let close = -1;
+		for (let j = i + 1; j < lines.length; j++) {
+			const m = FENCE_RE.exec(lines[j] ?? '');
+			const r = m?.[1];
+			if (r !== undefined && r.charAt(0) === ch && r.length >= run.length && (lines[j] ?? '').trim() === r) {
+				close = j;
+				break;
+			}
+		}
+		if (close === -1) {
+			i++;
+			continue;
+		}
+		for (let k = i; k <= close; k++) fenced.add(k);
+		i = close + 1;
+	}
+	return fenced;
+}
+
+// The one block scan shared by parseDocument and findBlockRange. The block is
+// the LAST %%md-annotation line outside fenced code (so a stray literal
+// earlier in the body, or a note documenting the format inside a code fence,
+// cannot hijack the real block), closed by the first %% line after it.
+// closeIdx is -1 for an unclosed block (e.g. truncated by a sync conflict),
+// which then extends to end-of-file rather than being dropped.
+interface BlockLines {
+	openIdx: number;
+	closeIdx: number;
+}
+
+function locateBlock(lines: ReadonlyArray<string>): BlockLines | null {
+	let fenced: Set<number> | null = null;
 	let openIdx = -1;
 	for (let i = lines.length - 1; i >= 0; i--) {
 		const line = lines[i];
-		if (line !== undefined && isMarkerLine(line, BLOCK_OPEN)) {
-			openIdx = i;
-			break;
-		}
+		if (line === undefined || !isMarkerLine(line, BLOCK_OPEN)) continue;
+		// Computed lazily: only notes with a marker line pay for the scan.
+		fenced ??= fencedLines(lines);
+		if (fenced.has(i)) continue;
+		openIdx = i;
+		break;
 	}
-	if (openIdx === -1) {
-		return { body: doc, annotations: [], unparseable: [], legacyCategoryKey: false };
-	}
-
-	// First closing marker after the open. An unclosed block (e.g. truncated
-	// by a sync conflict) extends to end-of-file rather than being dropped.
+	if (openIdx === -1) return null;
 	let closeIdx = -1;
 	for (let i = openIdx + 1; i < lines.length; i++) {
 		const line = lines[i];
@@ -67,6 +130,43 @@ export function parseDocument(doc: string): ParsedDocument {
 			break;
 		}
 	}
+	return { openIdx, closeIdx };
+}
+
+// Document offsets of a located block (see BlockRange).
+function blockRangeOf(lines: ReadonlyArray<string>, at: BlockLines): BlockRange {
+	const lastIdx = at.closeIdx === -1 ? lines.length - 1 : at.closeIdx;
+	let start = 0;
+	for (let i = 0; i < at.openIdx; i++) start += (lines[i]?.length ?? 0) + 1;
+	let end = start;
+	for (let i = at.openIdx; i <= lastIdx; i++) {
+		end += lines[i]?.length ?? 0;
+		if (i < lastIdx) end += 1;
+	}
+	return { start, end };
+}
+
+// `doc` with every character in `range` except newlines replaced by a space,
+// so offsets are unchanged but nothing inside the block can be matched.
+function blankRange(doc: string, range: BlockRange): string {
+	return doc.slice(0, range.start) + doc.slice(range.start, range.end).replace(/[^\n]/g, ' ') + doc.slice(range.end);
+}
+
+export function parseDocument(doc: string): ParsedDocument {
+	const lines = doc.split('\n');
+	const at = locateBlock(lines);
+	if (at === null) {
+		return {
+			body: doc,
+			matchBody: doc,
+			blockRange: null,
+			annotations: [],
+			unparseable: [],
+			legacyCategoryKey: false,
+		};
+	}
+	const { openIdx, closeIdx } = at;
+	const blockRange = blockRangeOf(lines, at);
 
 	const contentEnd = closeIdx === -1 ? lines.length : closeIdx;
 	const contentLines = lines.slice(openIdx + 1, contentEnd);
@@ -76,7 +176,9 @@ export function parseDocument(doc: string): ParsedDocument {
 	const tailLines = closeIdx === -1 ? [] : lines.slice(closeIdx + 1);
 	const tail = tailLines.join('\n');
 	const bodyLines = lines.slice(0, openIdx);
-	const body = tail.trim() === '' ? bodyLines.join('\n') : bodyLines.join('\n') + '\n' + tail;
+	const hasTail = tail.trim() !== '';
+	const body = hasTail ? bodyLines.join('\n') + '\n' + tail : bodyLines.join('\n');
+	const matchBody = hasTail ? blankRange(doc, blockRange) : body;
 
 	const annotations: Annotation[] = [];
 	const unparseable: string[] = [];
@@ -98,7 +200,7 @@ export function parseDocument(doc: string): ParsedDocument {
 		} else unparseable.push(raw);
 	}
 
-	return { body, annotations, unparseable, legacyCategoryKey };
+	return { body, matchBody, blockRange, annotations, unparseable, legacyCategoryKey };
 }
 
 // A parsed line written before v1.0.20: it carries the old "format" key and
@@ -109,44 +211,21 @@ function usesLegacyCategoryKey(parsed: unknown): boolean {
 	return typeof r.category !== 'string' && typeof r.format === 'string';
 }
 
-// Byte range of the end-of-file block within `doc`, from the start of the
-// %%md-annotation line to the end of its closing %% line (end-of-document when
-// the block was never closed). Null when the document has no block. Used to
-// collapse the block out of sight in the editor — see the
-// "Hide the annotation block" setting.
-export interface BlockRange {
-	start: number;
-	end: number;
-}
-
+// Byte range of the end-of-file block within `doc` (see BlockRange). Null
+// when the document has no block. Used to collapse the block out of sight in
+// the editor — see the "Hide the annotation block" setting.
 export function findBlockRange(doc: string): BlockRange | null {
 	const lines = doc.split('\n');
-	let openIdx = -1;
-	for (let i = lines.length - 1; i >= 0; i--) {
-		const line = lines[i];
-		if (line !== undefined && isMarkerLine(line, BLOCK_OPEN)) {
-			openIdx = i;
-			break;
-		}
-	}
-	if (openIdx === -1) return null;
-	let closeIdx = lines.length - 1;
-	for (let i = openIdx + 1; i < lines.length; i++) {
-		const line = lines[i];
-		if (line !== undefined && isMarkerLine(line, BLOCK_CLOSE)) {
-			closeIdx = i;
-			break;
-		}
-	}
+	const at = locateBlock(lines);
+	return at === null ? null : blockRangeOf(lines, at);
+}
 
-	let start = 0;
-	for (let i = 0; i < openIdx; i++) start += (lines[i]?.length ?? 0) + 1;
-	let end = start;
-	for (let i = openIdx; i <= closeIdx; i++) {
-		end += lines[i]?.length ?? 0;
-		if (i < closeIdx) end += 1;
-	}
-	return { start, end };
+// True when [from, to] touches the block: a selection that ends inside it, or
+// a caret placed in it. Editor offsets are document offsets.
+export function touchesBlock(block: BlockRange | null, from: number, to: number): boolean {
+	if (block === null) return false;
+	if (from === to) return from > block.start && from <= block.end;
+	return from < block.end && to > block.start;
 }
 
 // ── Serialization ──────────────────────────────────────────────────────────
@@ -172,7 +251,12 @@ export function serializeAnnotationLine(a: Annotation): string {
 			if (!known.has(key)) out[key] = a.extras[key];
 		}
 	}
-	return JSON.stringify(out);
+	// Obsidian ends a %%comment%% at the next "%%" ANYWHERE — so a comment,
+	// quote or context string containing "%%" (e.g. near an inline %%note%%)
+	// would close the block early, leak the rest of it into Reading view, and
+	// get its [[links]]/#tags indexed. "\u0025" is the same character in
+	// JSON, so the line still parses back to exactly the same value.
+	return JSON.stringify(out).replace(/%/g, '\\u0025');
 }
 
 // Reassemble the full document: body verbatim, then the block at end-of-file.

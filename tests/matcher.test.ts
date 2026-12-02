@@ -287,3 +287,23 @@ describe('repairSelector', () => {
 		expect(resolveSelector(DOC, sel)).toMatchObject({ status: 'matched', confidence: 1 });
 	});
 });
+
+describe('ResolveCache — orphan results reused while the body is unchanged (audit Low)', () => {
+	it('serves a cached orphan for identical text and recomputes for new text', async () => {
+		const { ResolveCache, resolveSelectors } = await import('../src/core/matcher');
+		const cache = new ResolveCache();
+		const sel = { exact: 'vanished words here', prefix: 'nothing ', suffix: ' at all' };
+		const body = 'The note says something else entirely.';
+		const first = resolveSelectors(body, [{ id: 'o', selector: sel }], cache).get('o');
+		expect(first?.status).toBe('orphaned');
+		const second = resolveSelectors(body, [{ id: 'o', selector: sel }], cache).get('o');
+		// Same object back: the fuzzy scan did not run again.
+		expect(second).toBe(first);
+		const healed = resolveSelectors(
+			'Now there are nothing vanished words here at all.',
+			[{ id: 'o', selector: sel }],
+			cache,
+		).get('o');
+		expect(healed?.status).toBe('matched');
+	});
+});

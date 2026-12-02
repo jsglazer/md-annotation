@@ -671,6 +671,18 @@ export function gutterStyleVars(
 
 // Every property gutterStyleVars can emit — the card element is reused across
 // renders, so stale ones must be cleared before the new set is applied.
+// Every property highlightStyleVars / highlightStyleText can set on a
+// highlighted element. The Live Preview widget painter and the Reading-view
+// atom painter both allow-list and tear down exactly these, so nothing else on
+// a foreign element (MathJax, Obsidian widgets) is disturbed.
+export const HIGHLIGHT_STYLE_PROPS: ReadonlyArray<string> = [
+	'--mdann-light-fg',
+	'--mdann-light-bg',
+	'--mdann-dark-fg',
+	'--mdann-dark-bg',
+	'font-size',
+];
+
 export const GUTTER_STYLE_PROPS = [
 	'--mdann-g-light-fg',
 	'--mdann-g-light-bg',

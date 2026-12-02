@@ -213,6 +213,12 @@ body.theme-dark .mdann-gutter-card {
 	overflow: hidden;
 }
 
+/* Applied for an instant while the measure pass reads a note box's natural
+   height (scrollHeight), then removed as the measured height is set */
+.mdann-gutter-text.mdann-gutter-text-measuring {
+	height: 0 !important;
+}
+
 .mdann-gutter-text:focus {
 	outline: none;
 	box-shadow: none;

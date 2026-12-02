@@ -53,6 +53,8 @@ describe('parseDocument — valid input', () => {
 		const parsed = parseDocument(BODY);
 		expect(parsed).toEqual({
 			body: BODY,
+			matchBody: BODY,
+			blockRange: null,
 			annotations: [],
 			unparseable: [],
 			legacyCategoryKey: false,

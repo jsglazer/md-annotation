@@ -25,7 +25,6 @@
 // old `getFormatNames` / `getFormatCommandId` still work, so existing script
 // blocks keep running unchanged.
 
-import type { Vault } from 'obsidian';
 
 import { BLOCK_OPEN, parseDocument } from './core/block';
 import type { Annotation } from './core/types';
@@ -62,11 +61,53 @@ function clone(a: Annotation): ApiAnnotation {
 // Kept in sync with main.ts's per-category command registration.
 export const CATEGORY_COMMAND_PREFIX = 'md-annotation:apply-';
 
-export function createApi(vault: Vault, getCategoryNames: () => string[]): MdAnnotationAPI {
+// The slice of Obsidian's Vault the API reads through (narrowed so the API
+// can be exercised against a fake vault in tests).
+export interface ApiFile {
+	path: string;
+	extension: string;
+	stat: { mtime: number };
+}
+
+export interface ApiVault {
+	getFileByPath(path: string): ApiFile | null;
+	getMarkdownFiles(): ApiFile[];
+	cachedRead(file: ApiFile): Promise<string>;
+}
+
+// Optional live source: the plugin's own parsed state for notes it already
+// has open, which includes edits still waiting in the 500 ms write queue and
+// text an editor holds that is not saved yet. Returns null for a note the
+// plugin has not parsed, which then falls back to reading the vault.
+export type LiveAnnotations = (path: string) => ReadonlyArray<Annotation> | null;
+
+export function createApi(
+	vault: ApiVault,
+	getCategoryNames: () => string[],
+	live: LiveAnnotations = () => null,
+): MdAnnotationAPI {
 	const getCategoryCommandId = (categoryName: string): string | null =>
 		getCategoryNames().includes(categoryName)
 			? `${CATEGORY_COMMAND_PREFIX}${categoryName}`
 			: null;
+
+	// Parsed annotations of notes read from disk, valid while the file's mtime
+	// is unchanged — a dataview block re-runs on every render, and without
+	// this getAllAnnotations re-read and re-parsed the whole vault each time.
+	const diskCache = new Map<string, { mtime: number; annotations: Annotation[] }>();
+
+	const fromDisk = async (file: ApiFile): Promise<ReadonlyArray<Annotation>> => {
+		const hit = diskCache.get(file.path);
+		if (hit && hit.mtime === file.stat.mtime) return hit.annotations;
+		const doc = await vault.cachedRead(file);
+		// Cheap pre-filter before the full parse.
+		const annotations = doc.includes(BLOCK_OPEN) ? parseDocument(doc).annotations : [];
+		diskCache.set(file.path, { mtime: file.stat.mtime, annotations });
+		return annotations;
+	};
+
+	const annotationsOf = async (file: ApiFile): Promise<ReadonlyArray<Annotation>> =>
+		live(file.path) ?? (await fromDisk(file));
 
 	return {
 		getCategoryNames,
@@ -77,21 +118,21 @@ export function createApi(vault: Vault, getCategoryNames: () => string[]): MdAnn
 		async getAnnotations(path: string): Promise<ApiAnnotation[]> {
 			const file = vault.getFileByPath(path);
 			if (!file || file.extension !== 'md') return [];
-			const doc = await vault.cachedRead(file);
-			return parseDocument(doc).annotations.map(clone);
+			return (await annotationsOf(file)).map(clone);
 		},
 
 		async getAllAnnotations(): Promise<FileAnnotations[]> {
 			const out: FileAnnotations[] = [];
+			const present = new Set<string>();
 			for (const file of vault.getMarkdownFiles()) {
-				const doc = await vault.cachedRead(file);
-				// Cheap pre-filter before the full parse.
-				if (!doc.includes(BLOCK_OPEN)) continue;
-				const annotations = parseDocument(doc).annotations;
+				present.add(file.path);
+				const annotations = await annotationsOf(file);
 				if (annotations.length > 0) {
 					out.push({ path: file.path, annotations: annotations.map(clone) });
 				}
 			}
+			// Forget renamed/deleted notes so the cache never outgrows the vault.
+			for (const path of [...diskCache.keys()]) if (!present.has(path)) diskCache.delete(path);
 			return out;
 		},
 	};

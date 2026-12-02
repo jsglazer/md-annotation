@@ -2,17 +2,18 @@
 // to Obsidian. All decision logic lives in src/core/; this file only injects
 // App/Vault/Workspace, timers, and randomness at the boundary.
 
-import type { App, Editor, MarkdownFileInfo, TFile } from 'obsidian';
+import type { Editor, MarkdownFileInfo, TFile } from 'obsidian';
 import { MarkdownView, Notice, Plugin } from 'obsidian';
-import { Transaction } from '@codemirror/state';
 import type { EditorView } from '@codemirror/view';
 
 import type { MdAnnotationAPI } from './api';
 import { createApi } from './api';
-import { createAnnotation, formatTimestamp, generateAnnotationId } from './core/annotation';
+import { AnnotationClipboard } from './clipboard';
+import { createAnnotation, formatTimestamp, generateUniqueIds } from './core/annotation';
 import {
 	BLOCK_OPEN,
 	parseDocument,
+	touchesBlock,
 	removeAnnotation,
 	removeAnnotations,
 	normalizeBlock,
@@ -22,14 +23,17 @@ import {
 	upsertAnnotation,
 } from './core/block';
 import type { MatchResult } from './core/matcher';
-import { captureSelector, repairSelector, resolveSelectors } from './core/matcher';
-import { nearestAnnotationId } from './core/ordering';
+import { ResolveCache, captureSelector, repairSelector, resolveSelectors } from './core/matcher';
+import { OrphanTracker, isOrphaned, orphanIds } from './core/orphans';
+import { findConflictingAnnotation } from './core/overlap';
+import type { Scheduler } from './core/queue';
 import { WriteQueue } from './core/queue';
 import type { MdAnnotationSettings } from './core/settings';
 import { isUnsafeKey, normalizeSettings, usableCategoryNames } from './core/settings';
-import type { AnnotationTransfer, PlacedAnnotation } from './core/transfer';
-import { buildTransfer, transferToAnnotations } from './core/transfer';
+import { excerpt } from './core/text';
+import type { PlacedAnnotation } from './core/transfer';
 import type { Annotation, AnnotationType, TextQuoteSelector } from './core/types';
+import { applyThroughEditors } from './editor/applyEdit';
 import { EditorGutter } from './editor/gutterLayer';
 import {
 	applyEditorDecorations,
@@ -39,16 +43,19 @@ import {
 } from './editor/livePreview';
 import { ReadingGutter } from './editor/readingGutter';
 import { createReadingPostProcessor, paintLivePreviewTables, sweepHighlightSpans } from './editor/readingView';
+import type { EditorNote } from './editorNote';
+import { Navigation } from './navigation';
+import type { PendingReveal } from './navigation';
 import { MdAnnotationSettingTab } from './settingsTab';
 import type { FileAnnotationState } from './state';
+import { stateDescribes } from './state';
 import { CategorySuggestModal } from './ui/categorySuggest';
+import type { SidebarHost } from './ui/sidebar';
 import { AnnotationSidebarView, SIDEBAR_VIEW_TYPE } from './ui/sidebar';
 import { ToolbarHighlighter } from './ui/toolbarHighlight';
 
 const WRITE_DEBOUNCE_MS = 500;
 const DISK_REFRESH_DEBOUNCE_MS = 400;
-const SYNC_DEBOUNCE_MS = 150;
-const TEXT_FLASH_MS = 1200;
 // An annotation orphans transiently all the time — deleting a word before
 // retyping it, a paste that lands in two steps. The prompt waits this long for
 // the text to settle, and cancels if the annotation re-matches meanwhile.
@@ -63,25 +70,15 @@ const READING_GUTTER_DEBOUNCE_MS = 60;
 // finish first — handler order across two separate plugins is not guaranteed.
 const TOOLBAR_HIGHLIGHT_DELAY_MS = 50;
 
-// Shortens a quote for a one-line Notice, on a word boundary where there is
-// one close enough to the cut.
+// A quote is shortened to this for a one-line Notice.
 const EXCERPT_LENGTH = 48;
 
-function excerpt(text: string): string {
-	const flat = text.replace(/\s+/g, ' ').trim();
-	if (flat.length <= EXCERPT_LENGTH) return flat;
-	const cut = flat.slice(0, EXCERPT_LENGTH);
-	const space = cut.lastIndexOf(' ');
-	return (space > EXCERPT_LENGTH / 2 ? cut.slice(0, space) : cut) + '…';
-}
+const windowScheduler: Scheduler = {
+	set: (fn, ms) => window.setTimeout(fn, ms),
+	clear: (handle) => window.clearTimeout(handle),
+};
 
-// app.commands isn't part of Obsidian's public API surface, so it has no
-// typings — used only to invoke the core "Toggle the right sidebar" command
-// from toggleSidebar() below (see that method for why).
-type AppWithCommands = App & { commands: { executeCommandById(id: string): boolean } };
-const TOGGLE_RIGHT_SIDEBAR_COMMAND_ID = 'app:toggle-right-sidebar';
-
-export default class MdAnnotationPlugin extends Plugin {
+export default class MdAnnotationPlugin extends Plugin implements SidebarHost {
 	settings: MdAnnotationSettings = normalizeSettings(null);
 	queue!: WriteQueue;
 	// Public query API for dataviewjs / datacorejs blocks — see src/api.ts.
@@ -104,33 +101,40 @@ export default class MdAnnotationPlugin extends Plugin {
 	private toolbarHighlighter!: ToolbarHighlighter;
 	private editorTimers = new Map<EditorView, number>();
 	private diskTimers = new Map<string, number>();
-	// Orphan prompting state, per file path: which ids were already orphaned
-	// the last time the note resolved (so only a NEW orphan prompts), the ids
-	// waiting out ORPHAN_PROMPT_DELAY_MS, and that path's pending timer.
-	private orphanedIds = new Map<string, Set<string>>();
-	private pendingOrphans = new Map<string, Set<string>>();
-	private orphanPromptTimers = new Map<string, number>();
+	// Bumped every time a path's state is rebuilt. An async refresh that read
+	// the note before an await compares it afterwards, so an older snapshot
+	// never replaces state a newer one (e.g. an editor resolve) produced.
+	private stateGen = new Map<string, number>();
+	// Per-path memo of selectors that came out orphaned against an unchanged
+	// body, so re-resolving after every block write skips the fuzzy scan.
+	private resolveCaches = new Map<string, ResolveCache>();
+	// Orphan prompting: which ids were already orphaned the last time a note
+	// resolved (so only a NEW orphan prompts), and the settle timers.
+	private orphans!: OrphanTracker;
+	// The note each orphan Notice that is still on screen acts on. Kept as a
+	// mutable holder so a rename while the Notice is up retargets its Delete.
+	private orphanNoticeTargets = new Set<{ path: string }>();
 	private changeListeners = new Set<() => void>();
-	// A one-shot request the sidebar consumes on its next render: scroll to
-	// (and optionally flash/focus) the entry for `id`.
-	private pendingReveal: { path: string; id: string; flash: boolean; focus: boolean } | null = null;
+	private nav!: Navigation;
+	private clipboard!: AnnotationClipboard;
 	// Paths whose already-rendered Reading view has been re-rendered once after
 	// annotations first loaded (fixes formatting not appearing until a toggle).
 	private initialRendered = new Set<string>();
-	private syncTimer: number | null = null;
 	// Category names that currently have a generated "Apply - <name>" command,
 	// so syncCategoryCommands can diff against settings and add/remove as they
 	// change.
 	private categoryCommandNames = new Set<string>();
-	// The last "Copy selection with annotations": the copied text plus the
-	// annotations covering it. Held in memory only — it is provenance for a
-	// paste in this session, not a document, so it deliberately does not
-	// survive a restart (and does not cross into another Obsidian window).
-	private transfer: AnnotationTransfer | null = null;
 
 	async onload(): Promise<void> {
 		this.settings = normalizeSettings(await this.loadData());
-		this.api = createApi(this.app.vault, () => Object.keys(this.settings.categoryStyles));
+		this.api = createApi(
+			this.app.vault,
+			() => Object.keys(this.settings.categoryStyles),
+			// Notes the plugin already has parsed answer from its own state,
+			// which includes edits still in the write queue and unsaved editor
+			// text — so a dataview table agrees with the sidebar.
+			(path) => this.states.get(path)?.annotations ?? null,
+		);
 
 		this.queue = new WriteQueue(
 			{
@@ -141,19 +145,33 @@ export default class MdAnnotationPlugin extends Plugin {
 					// time a selector self-heals while you type near an
 					// annotation. Applying the same edit through that editor is
 					// the same result with nothing to merge.
-					if (this.applyThroughEditor(path, mutate)) return;
+					if (applyThroughEditors(this.editors, editorViewPath, path, mutate)) return;
 					const file = this.app.vault.getFileByPath(path);
-					if (!file) return;
+					// Renames re-key the queue, so this means the note is gone
+					// (deleted, or moved outside anything we were told about).
+					// Never drop the edits silently: say so through onError.
+					if (!file) throw new Error(`note not found: ${path}`);
 					await this.app.vault.process(file, mutate);
 				},
 			},
 			WRITE_DEBOUNCE_MS,
-			{
-				set: (fn, ms) => window.setTimeout(fn, ms),
-				clear: (handle) => window.clearTimeout(handle),
+			windowScheduler,
+			(key, error) => {
+				console.error('MD Annotation: write failed', key, error);
+				new Notice(`MD Annotation: failed to write ${key}`);
 			},
-			(key) => new Notice(`MD Annotation: failed to write ${key}`),
 		);
+		this.orphans = new OrphanTracker(
+			windowScheduler,
+			ORPHAN_PROMPT_DELAY_MS,
+			() => this.settings.promptOnNewOrphan,
+			(path, ids) => this.promptForOrphans(path, ids),
+		);
+		this.nav = new Navigation(this.app, this);
+		this.clipboard = new AnnotationClipboard({
+			readEditorNote: (path, doc) => this.readEditorNote(path, doc),
+			addPlaced: (path, placed) => this.addPlaced(path, placed),
+		});
 
 		this.registerEditorExtension(buildEditorExtension(this));
 		this.registerMarkdownPostProcessor(createReadingPostProcessor(this));
@@ -195,7 +213,7 @@ export default class MdAnnotationPlugin extends Plugin {
 					if (file) {
 						const nearest = this.nearestToCursor(file.path);
 						if (nearest) {
-							void this.revealInSidebar(file.path, nearest, {
+							void this.nav.revealInSidebar(file.path, nearest, {
 								flash: false,
 								focus: false,
 								activate: false,
@@ -300,7 +318,7 @@ export default class MdAnnotationPlugin extends Plugin {
 			name: 'Copy selection with annotations',
 			icon: 'copy',
 			editorCallback: (editor, ctx) => {
-				this.copyWithAnnotations(editor, ctx);
+				this.clipboard.copy(editor, ctx);
 			},
 		});
 		this.addCommand({
@@ -308,7 +326,7 @@ export default class MdAnnotationPlugin extends Plugin {
 			name: 'Paste with annotations',
 			icon: 'clipboard-paste',
 			editorCallback: (editor, ctx) => {
-				this.pasteWithAnnotations(editor, ctx);
+				this.clipboard.paste(editor, ctx);
 			},
 		});
 
@@ -337,17 +355,13 @@ export default class MdAnnotationPlugin extends Plugin {
 		);
 		this.registerEvent(
 			this.app.vault.on('rename', (file, oldPath) => {
-				const state = this.states.get(oldPath);
-				this.states.delete(oldPath);
-				if (state) this.states.set(file.path, state);
-				this.forgetOrphanTracking(oldPath);
-				this.notifyChange();
+				this.onRename(oldPath, file.path);
 			}),
 		);
 		this.registerEvent(
 			this.app.vault.on('delete', (file) => {
-				this.states.delete(file.path);
-				this.forgetOrphanTracking(file.path);
+				this.queue.discard(file.path);
+				this.forgetPath(file.path);
 				this.notifyChange();
 			}),
 		);
@@ -391,14 +405,9 @@ export default class MdAnnotationPlugin extends Plugin {
 		this.editorTimers.clear();
 		for (const timer of this.diskTimers.values()) window.clearTimeout(timer);
 		this.diskTimers.clear();
-		for (const timer of this.orphanPromptTimers.values()) window.clearTimeout(timer);
-		this.orphanPromptTimers.clear();
-		this.pendingOrphans.clear();
-		this.orphanedIds.clear();
-		if (this.syncTimer !== null) {
-			window.clearTimeout(this.syncTimer);
-			this.syncTimer = null;
-		}
+		this.orphans.dispose();
+		this.orphanNoticeTargets.clear();
+		this.nav.dispose();
 		if (this.readingGutterTimer !== null) {
 			window.clearTimeout(this.readingGutterTimer);
 			this.readingGutterTimer = null;
@@ -492,7 +501,13 @@ export default class MdAnnotationPlugin extends Plugin {
 		if (cached) return cached;
 		const file = this.app.vault.getFileByPath(path);
 		if (!file || file.extension !== 'md') return null;
+		const gen = this.stateGen.get(path) ?? 0;
 		const doc = await this.app.vault.cachedRead(file);
+		// Something (an editor resolve, another ensureFileState) built this
+		// note's state while the read was in flight — that state is newer
+		// than the snapshot just read, so keep it.
+		const fresh = this.states.get(path);
+		if (fresh && (this.stateGen.get(path) ?? 0) !== gen) return fresh;
 		const state = this.setStateFromDoc(path, doc);
 		// The Reading view's post-processor may have already rendered this note
 		// before its annotations were parsed (so nothing was highlighted). Now
@@ -519,7 +534,15 @@ export default class MdAnnotationPlugin extends Plugin {
 
 	// Parse + resolve one document snapshot, persist self-healed selectors,
 	// and cache the result.
-	private setStateFromDoc(path: string, doc: string): FileAnnotationState {
+	//
+	// The snapshot is first run through every block edit still waiting in the
+	// write queue for this note. A re-resolve that lands inside the 500 ms
+	// write debounce — typing right after adding a highlight, toggling a
+	// status, or deleting — would otherwise rebuild state from text that does
+	// not contain the change yet, and the edit would visibly revert until the
+	// write landed.
+	private setStateFromDoc(path: string, snapshot: string): FileAnnotationState {
+		const doc = this.queue.hasPending(path) ? this.queue.preview(path, snapshot) : snapshot;
 		const parsed = parseDocument(doc);
 
 		// The category field was spelled "format" before v1.0.20. Reading is
@@ -530,9 +553,15 @@ export default class MdAnnotationPlugin extends Plugin {
 			this.queue.request(path, (text) => normalizeBlock(text));
 		}
 
+		let cache = this.resolveCaches.get(path);
+		if (!cache) {
+			cache = new ResolveCache();
+			this.resolveCaches.set(path, cache);
+		}
 		const outcomes = resolveSelectors(
-			parsed.body,
+			parsed.matchBody,
 			parsed.annotations.map((a) => ({ id: a.id, selector: a.selector })),
+			cache,
 		);
 
 		// Self-healing: persist refreshed selectors from high-confidence
@@ -553,20 +582,22 @@ export default class MdAnnotationPlugin extends Plugin {
 		// "Fix orphans" button runs. Off by default: an orphan you can see and
 		// fix beats a highlight that moved without being asked to.
 		if (this.settings.autoRepairOrphans) {
-			this.repairOrphans(parsed.body, parsed.annotations, outcomes, path);
+			this.repairOrphans(parsed.matchBody, parsed.annotations, outcomes, path);
 		}
 
 		// Prompting reads the outcomes AFTER any repair, so an orphan that the
 		// automatic pass just re-anchored never announces itself.
-		this.trackOrphans(path, parsed.annotations, outcomes);
+		this.orphans.track(path, parsed.annotations, outcomes);
 
 		const state: FileAnnotationState = {
-			body: parsed.body,
+			body: parsed.matchBody,
+			blockRange: parsed.blockRange,
 			annotations: parsed.annotations,
 			unparseable: parsed.unparseable,
 			outcomes,
 		};
 		this.states.set(path, state);
+		this.stateGen.set(path, (this.stateGen.get(path) ?? 0) + 1);
 		this.notifyChange();
 		return state;
 	}
@@ -584,53 +615,117 @@ export default class MdAnnotationPlugin extends Plugin {
 				void (async () => {
 					const file = this.app.vault.getFileByPath(path);
 					if (!file) return;
+					const gen = this.stateGen.get(path) ?? 0;
 					const doc = await this.app.vault.cachedRead(file);
+					// A newer state arrived while reading (an editor opened the
+					// note and resolved it) — the disk snapshot is the older one.
+					if ((this.stateGen.get(path) ?? 0) !== gen || this.hasEditorFor(path)) return;
 					this.setStateFromDoc(path, doc);
 				})();
 			}, DISK_REFRESH_DEBOUNCE_MS),
 		);
 	}
 
-	// Apply one queued block edit through the editor that has `path` open,
-	// returning false when no editing view holds it (the caller then writes to
-	// the vault as before). `this.editors` only ever holds real note editors —
-	// Reading-view-only leaves are absent, and embedded table-cell views are
-	// detached — so falling through is exactly the "nobody is editing this"
-	// case where a disk write is safe.
-	//
-	// Two details keep the edit invisible: only the stretch that actually
-	// changed is replaced (every mutation here rewrites the end-of-file block,
-	// so the diff is a tail edit and the cursor/selection upstream of it never
-	// moves), and the transaction is kept out of the undo history — the user
-	// did not ask for a selector refresh, so ⌘Z must still undo their typing.
-	private applyThroughEditor(path: string, mutate: (text: string) => string): boolean {
-		for (const view of this.editors) {
-			if (editorViewPath(view) !== path) continue;
-			const current = view.state.doc.toString();
-			const next = mutate(current);
-			// Nothing to do, but the file IS open here — claiming the write stops
-			// the vault path from re-writing identical bytes.
-			if (next === current) return true;
-			let start = 0;
-			const shortest = Math.min(current.length, next.length);
-			while (start < shortest && current[start] === next[start]) start++;
-			let endCurrent = current.length;
-			let endNext = next.length;
-			while (
-				endCurrent > start &&
-				endNext > start &&
-				current[endCurrent - 1] === next[endNext - 1]
-			) {
-				endCurrent--;
-				endNext--;
-			}
-			view.dispatch({
-				changes: { from: start, to: endCurrent, insert: next.slice(start, endNext) },
-				annotations: Transaction.addToHistory.of(false),
-			});
-			return true;
+	// A note (or a folder holding notes) was renamed. Every per-path record
+	// moves with it — above all the write queue: an edit still inside its
+	// debounce window would otherwise fire against the old path and be lost.
+	// Obsidian may report a folder rename once for the folder and again for
+	// each note in it; re-keying is a no-op the second time.
+	private onRename(oldPath: string, newPath: string): void {
+		const moves: Array<[string, string]> = [];
+		const prefix = oldPath + '/';
+		const known = new Set<string>([
+			...this.states.keys(),
+			...this.queue.pendingKeys(),
+			...this.diskTimers.keys(),
+		]);
+		for (const key of known) {
+			if (key === oldPath) moves.push([key, newPath]);
+			else if (key.startsWith(prefix)) moves.push([key, newPath + key.slice(oldPath.length)]);
 		}
-		return false;
+		for (const [from, to] of moves) {
+			this.queue.rename(from, to);
+			const state = this.states.get(from);
+			this.states.delete(from);
+			if (state) this.states.set(to, state);
+			const gen = this.stateGen.get(from);
+			this.stateGen.delete(from);
+			if (gen !== undefined) this.stateGen.set(to, gen);
+			const cache = this.resolveCaches.get(from);
+			this.resolveCaches.delete(from);
+			if (cache) this.resolveCaches.set(to, cache);
+			if (this.initialRendered.delete(from)) this.initialRendered.add(to);
+			const timer = this.diskTimers.get(from);
+			if (timer !== undefined) {
+				window.clearTimeout(timer);
+				this.diskTimers.delete(from);
+				this.scheduleDiskRefresh(to);
+			}
+			this.orphans.rename(from, to);
+			for (const target of this.orphanNoticeTargets) if (target.path === from) target.path = to;
+			this.nav.renamePath(from, to);
+		}
+		this.notifyChange();
+	}
+
+	private forgetPath(path: string): void {
+		this.states.delete(path);
+		this.stateGen.delete(path);
+		this.resolveCaches.delete(path);
+		this.initialRendered.delete(path);
+		this.orphans.forget(path);
+	}
+
+	// The note as `doc` (the editor's current text) reads, resolved — what a
+	// command acting on the selection checks against. The cached state is
+	// reused when it still describes this text; otherwise (an edit the
+	// debounced resolve has not caught up with) it is resolved afresh.
+	private readEditorNote(path: string, doc: string): EditorNote {
+		const parsed = parseDocument(this.queue.hasPending(path) ? this.queue.preview(path, doc) : doc);
+		const state = this.states.get(path);
+		if (state && state.body === parsed.matchBody) {
+			return {
+				body: state.body,
+				blockRange: parsed.blockRange,
+				annotations: state.annotations,
+				outcomes: state.outcomes,
+			};
+		}
+		const outcomes = resolveSelectors(
+			parsed.matchBody,
+			parsed.annotations.map((a) => ({ id: a.id, selector: a.selector })),
+			this.resolveCaches.get(path) ?? null,
+		);
+		return {
+			body: parsed.matchBody,
+			blockRange: parsed.blockRange,
+			annotations: parsed.annotations,
+			outcomes,
+		};
+	}
+
+	// Queue new annotations and show them straight away at the ranges they
+	// were created at, rather than after the next re-resolve.
+	private addPlaced(path: string, placed: ReadonlyArray<PlacedAnnotation>): void {
+		if (placed.length === 0) return;
+		const annotations = placed.map((p) => p.annotation);
+		this.queue.request(path, (text) => annotations.reduce((acc, a) => upsertAnnotation(acc, a), text));
+		const state = this.states.get(path);
+		if (state) {
+			for (const { annotation, start, end } of placed) {
+				state.annotations.push(annotation);
+				state.outcomes.set(annotation.id, {
+					status: 'matched',
+					start,
+					end,
+					confidence: 1,
+					refreshedSelector: null,
+				});
+			}
+			this.decorateAllFor(path);
+			this.rerenderPreviewsForPath(path);
+		}
+		this.notifyChange();
 	}
 
 	// ── Editor attachment (called by the CodeMirror ViewPlugin) ──────────────
@@ -725,7 +820,7 @@ export default class MdAnnotationPlugin extends Plugin {
 		if (path === null) return false;
 		const state = this.states.get(path);
 		if (!state || !view.contentDOM.querySelector('.cm-table-widget')) return false;
-		if (view.state.doc.sliceString(0, state.body.length) !== state.body) return false;
+		if (!stateDescribes(state, view.state.doc.toString())) return false;
 		return paintLivePreviewTables(
 			view.contentDOM,
 			(el) => {
@@ -845,153 +940,45 @@ export default class MdAnnotationPlugin extends Plugin {
 			new Notice('Select some text to annotate');
 			return;
 		}
-		const doc = editor.getValue();
-		const { body } = parseDocument(doc);
-		if (to > body.length) {
+		const note = this.readEditorNote(path, editor.getValue());
+		if (to > note.body.length || touchesBlock(note.blockRange, from, to)) {
 			new Notice('The annotation block itself cannot be annotated');
 			return;
 		}
+		// An annotation is never placed inside (or across) another one.
+		if (findConflictingAnnotation(note.annotations, note.outcomes, from, to)) {
+			new Notice(
+				from === to
+					? 'A comment cannot be placed inside an existing annotation'
+					: 'The selection overlaps an existing annotation — select text outside it',
+			);
+			return;
+		}
 
-		const selector = captureSelector(body, from, to);
+		const selector = captureSelector(note.body, from, to);
 		if (from === to && selector.prefix === '' && selector.suffix === '') {
 			new Notice('Cannot anchor a comment in an empty note');
 			return;
 		}
+		const nowMs = Date.now();
+		const [id] = generateUniqueIds(
+			1,
+			nowMs,
+			Math.random,
+			new Set(note.annotations.map((a) => a.id)),
+		);
+		if (id === undefined) return;
 		const annotation = createAnnotation({
-			id: generateAnnotationId(Date.now(), Math.random()),
+			id,
 			type,
 			category: categoryName,
 			selector,
 			comment: '',
 			author: this.settings.author,
-			nowMs: Date.now(),
+			nowMs,
 		});
-		this.queue.request(path, (text) => upsertAnnotation(text, annotation));
-
-		// Optimistic in-memory update so the highlight appears immediately.
-		const state = this.states.get(path);
-		if (state) {
-			state.annotations.push(annotation);
-			state.outcomes.set(annotation.id, {
-				status: 'matched',
-				start: from,
-				end: to,
-				confidence: 1,
-				refreshedSelector: null,
-			});
-			this.decorateAllFor(path);
-			this.rerenderPreviewsForPath(path);
-		}
-		this.notifyChange();
+		this.addPlaced(path, [{ annotation, start: from, end: to }]);
 		if (type === 'comment') void this.activateSidebar();
-	}
-
-	// ── Copy / paste with annotations ────────────────────────────────────────
-
-	// Stashes the selected text together with every annotation covering it, and
-	// puts the plain text on the system clipboard so an ordinary Ctrl+V still
-	// does the obvious thing.
-	private copyWithAnnotations(editor: Editor, ctx: MarkdownView | MarkdownFileInfo): void {
-		const path = ctx.file?.path;
-		if (path === undefined) return;
-		const from = editor.posToOffset(editor.getCursor('from'));
-		const to = editor.posToOffset(editor.getCursor('to'));
-		if (from === to) {
-			new Notice('Select some text to copy');
-			return;
-		}
-		const { body } = parseDocument(editor.getValue());
-		if (to > body.length) {
-			new Notice('The annotation block itself cannot be copied with annotations');
-			return;
-		}
-
-		const transfer = buildTransfer(body, this.placedAnnotations(path), from, to);
-		this.transfer = transfer;
-		void navigator.clipboard?.writeText(transfer.text).catch(() => undefined);
-		const n = transfer.annotations.length;
-		new Notice(
-			n === 0
-				? 'Copied — no annotations in the selection'
-				: `Copied with ${n} annotation${n === 1 ? '' : 's'}`,
-		);
-	}
-
-	// Inserts the stashed text at the cursor and writes its annotations into the
-	// destination note, re-anchored against the text as it now reads there.
-	private pasteWithAnnotations(editor: Editor, ctx: MarkdownView | MarkdownFileInfo): void {
-		const path = ctx.file?.path;
-		if (path === undefined) return;
-		const transfer = this.transfer;
-		if (!transfer) {
-			// eslint-disable-next-line obsidianmd/ui/sentence-case -- quotes the command's own name
-			new Notice('Nothing copied yet — run "Copy selection with annotations" first');
-			return;
-		}
-		const from = editor.posToOffset(editor.getCursor('from'));
-		const to = editor.posToOffset(editor.getCursor('to'));
-		const { body } = parseDocument(editor.getValue());
-		if (to > body.length) {
-			new Notice('Cannot paste into the annotation block');
-			return;
-		}
-
-		editor.replaceSelection(transfer.text);
-		const newBody = parseDocument(editor.getValue()).body;
-		const nowMs = Date.now();
-		const annotations = transferToAnnotations(transfer, {
-			body: newBody,
-			insertOffset: from,
-			ids: transfer.annotations.map(() => generateAnnotationId(nowMs, Math.random())),
-			nowIso: formatTimestamp(nowMs),
-		});
-		if (annotations.length > 0) {
-			this.queue.request(path, (text) =>
-				annotations.reduce((acc, a) => upsertAnnotation(acc, a), text),
-			);
-			// Optimistic in-memory placement so the highlights appear with the
-			// text rather than after the next re-resolve.
-			const state = this.states.get(path);
-			if (state) {
-				for (const [i, a] of annotations.entries()) {
-					const carried = transfer.annotations[i];
-					if (!carried) continue;
-					state.annotations.push(a);
-					state.outcomes.set(a.id, {
-						status: 'matched',
-						start: from + carried.start,
-						end: from + carried.end,
-						confidence: 1,
-						refreshedSelector: null,
-					});
-				}
-				this.decorateAllFor(path);
-				this.rerenderPreviewsForPath(path);
-			}
-			this.notifyChange();
-		}
-
-		const n = annotations.length;
-		new Notice(
-			n === 0
-				? 'Pasted — no annotations travelled with the text'
-				: `Pasted with ${n} annotation${n === 1 ? '' : 's'}`,
-		);
-	}
-
-	// Every annotation in `path` that currently resolves to a range, paired with
-	// that range. Orphans have no place in the text to copy from, so they are
-	// left behind.
-	private placedAnnotations(path: string): PlacedAnnotation[] {
-		const state = this.states.get(path);
-		if (!state) return [];
-		const placed: PlacedAnnotation[] = [];
-		for (const annotation of state.annotations) {
-			const outcome = state.outcomes.get(annotation.id);
-			if (outcome?.status !== 'matched') continue;
-			placed.push({ annotation, start: outcome.start, end: outcome.end });
-		}
-		return placed;
 	}
 
 	setComment(path: string, id: string, comment: string): void {
@@ -1070,8 +1057,7 @@ export default class MdAnnotationPlugin extends Plugin {
 	): number {
 		let repaired = 0;
 		for (const annotation of annotations) {
-			const outcome = outcomes.get(annotation.id);
-			if (outcome && outcome.status !== 'orphaned') continue;
+				if (!isOrphaned(outcomes.get(annotation.id))) continue;
 			const result = repairSelector(body, annotation.selector);
 			if (result.status !== 'matched') continue;
 			// Re-capture from where it actually landed, so the annotation is
@@ -1091,92 +1077,38 @@ export default class MdAnnotationPlugin extends Plugin {
 
 	// ── Orphan prompting ─────────────────────────────────────────────────────
 
-	// Called on every resolution of `path`. Diffs today's orphans against the
-	// last set to find the ones that JUST broke, and starts (or extends) the
-	// settle timer for them. An annotation that comes back before the timer
-	// fires is dropped from the pending set, so ordinary editing is silent.
-	private trackOrphans(
-		path: string,
-		annotations: ReadonlyArray<Annotation>,
-		outcomes: Map<string, MatchResult>,
-	): void {
-		const nowOrphaned = new Set<string>();
-		for (const annotation of annotations) {
-			const outcome = outcomes.get(annotation.id);
-			if (!outcome || outcome.status === 'orphaned') nowOrphaned.add(annotation.id);
-		}
-		const previously = this.orphanedIds.get(path);
-		this.orphanedIds.set(path, nowOrphaned);
-
-		if (!this.settings.promptOnNewOrphan) return;
-		// First sight of a note: everything already broken on disk is history,
-		// not something that just happened, so it is recorded without prompting.
-		if (previously === undefined) return;
-
-		const pending = this.pendingOrphans.get(path) ?? new Set<string>();
-		// Anything that healed (or was deleted) stops waiting to be announced.
-		for (const id of [...pending]) {
-			if (!nowOrphaned.has(id)) pending.delete(id);
-		}
-		for (const id of nowOrphaned) {
-			if (!previously.has(id)) pending.add(id);
-		}
-		if (pending.size === 0) {
-			this.pendingOrphans.delete(path);
-			this.clearOrphanTimer(path);
-			return;
-		}
-		this.pendingOrphans.set(path, pending);
-		this.clearOrphanTimer(path);
-		this.orphanPromptTimers.set(
-			path,
-			window.setTimeout(() => {
-				this.orphanPromptTimers.delete(path);
-				this.promptForOrphans(path);
-			}, ORPHAN_PROMPT_DELAY_MS),
-		);
-	}
-
-	private clearOrphanTimer(path: string): void {
-		const timer = this.orphanPromptTimers.get(path);
-		if (timer !== undefined) {
-			window.clearTimeout(timer);
-			this.orphanPromptTimers.delete(path);
-		}
-	}
-
-	private forgetOrphanTracking(path: string): void {
-		this.clearOrphanTimer(path);
-		this.pendingOrphans.delete(path);
-		this.orphanedIds.delete(path);
+	// Ids that are still orphaned annotations of `path` right now. Both the
+	// prompt and its Delete button re-check through this: the note may have
+	// changed (an undo re-matched the text) since the ids were collected.
+	private stillOrphaned(path: string, ids: ReadonlyArray<string>): string[] {
+		const state = this.states.get(path);
+		if (!state) return [];
+		const current = new Set(orphanIds(state.annotations, state.outcomes));
+		return ids.filter((id) => current.has(id));
 	}
 
 	// One Notice per settled batch, naming a single orphan by its text or
-	// counting several. Its Delete button removes exactly the ids in the batch;
-	// letting the Notice expire keeps them, still listed in the sidebar.
-	private promptForOrphans(path: string): void {
-		const pending = this.pendingOrphans.get(path);
-		this.pendingOrphans.delete(path);
-		if (!pending || pending.size === 0) return;
-
-		const state = this.states.get(path);
-		if (!state) return;
-		// Re-check against the current outcomes: the note may have changed
-		// again between the last resolution and this timer firing.
-		const ids = [...pending].filter((id) => {
-			const outcome = state.outcomes.get(id);
-			return state.annotations.some((a) => a.id === id) && (!outcome || outcome.status === 'orphaned');
-		});
+	// counting several. Its Delete button removes exactly the ids in the batch
+	// that are STILL orphaned when it is clicked; letting the Notice expire
+	// keeps them, still listed in the sidebar.
+	private promptForOrphans(path: string, pending: ReadonlyArray<string>): void {
+		const ids = this.stillOrphaned(path, pending);
 		if (ids.length === 0) return;
-
-		const first = state.annotations.find((a) => a.id === ids[0]);
+		const state = this.states.get(path);
+		const first = state?.annotations.find((a) => a.id === ids[0]);
 		const quote = first?.selector.exact ?? '';
 		const label =
 			ids.length > 1
 				? `${ids.length} annotations no longer match any text in this note`
 				: quote === ''
 					? 'A comment marker no longer matches anywhere in this note'
-					: `Annotation "${excerpt(quote)}" no longer matches any text in this note`;
+					: `Annotation "${excerpt(quote, EXCERPT_LENGTH)}" no longer matches any text in this note`;
+
+		// Up to ORPHAN_NOTICE_MS can pass before the click; a rename in the
+		// meantime moves this holder's path along (see onRename).
+		const target = { path };
+		this.orphanNoticeTargets.add(target);
+		window.setTimeout(() => this.orphanNoticeTargets.delete(target), ORPHAN_NOTICE_MS);
 
 		const frag = activeDocument.createDocumentFragment();
 		frag.createDiv({ text: `MD Annotation: ${label}`, cls: 'mdann-notice-text' });
@@ -1186,9 +1118,15 @@ export default class MdAnnotationPlugin extends Plugin {
 			cls: 'mod-warning',
 		});
 		del.addEventListener('click', () => {
-			this.deleteAnnotations(path, ids);
+			this.orphanNoticeTargets.delete(target);
+			const live = this.stillOrphaned(target.path, ids);
+			if (live.length === 0) {
+				new Notice('MD Annotation: nothing to delete — those annotations match again');
+				return;
+			}
+			this.deleteAnnotations(target.path, live);
 			new Notice(
-				`MD Annotation: deleted ${ids.length} orphaned annotation${ids.length === 1 ? '' : 's'}`,
+				`MD Annotation: deleted ${live.length} orphaned annotation${live.length === 1 ? '' : 's'}`,
 			);
 		});
 		const keep = row.createEl('button', { text: 'Keep' });
@@ -1218,8 +1156,7 @@ export default class MdAnnotationPlugin extends Plugin {
 			this.rerenderPreviewsForPath(path);
 			this.notifyChange();
 		}
-		const tracked = this.orphanedIds.get(path);
-		if (tracked) for (const id of drop) tracked.delete(id);
+		this.orphans.drop(path, drop);
 		return removed;
 	}
 
@@ -1228,23 +1165,14 @@ export default class MdAnnotationPlugin extends Plugin {
 	orphanCount(path: string): number {
 		const state = this.states.get(path);
 		if (!state) return 0;
-		return state.annotations.filter((a) => {
-			const outcome = state.outcomes.get(a.id);
-			return !outcome || outcome.status === 'orphaned';
-		}).length;
+		return orphanIds(state.annotations, state.outcomes).length;
 	}
 
 	// Sidebar "Delete all orphans" button.
 	deleteOrphansInNote(path: string): number {
 		const state = this.states.get(path);
 		if (!state) return 0;
-		const ids = state.annotations
-			.filter((a) => {
-				const outcome = state.outcomes.get(a.id);
-				return !outcome || outcome.status === 'orphaned';
-			})
-			.map((a) => a.id);
-		return this.deleteAnnotations(path, ids);
+		return this.deleteAnnotations(path, orphanIds(state.annotations, state.outcomes));
 	}
 
 	// Sidebar "Fix orphans" button: the same pass, on the note already parsed.
@@ -1273,12 +1201,17 @@ export default class MdAnnotationPlugin extends Plugin {
 			new Notice('Select the text to re-anchor this annotation to');
 			return;
 		}
-		const { body } = parseDocument(editor.getValue());
-		if (to > body.length) {
+		const note = this.readEditorNote(path, editor.getValue());
+		if (to > note.body.length || touchesBlock(note.blockRange, from, to)) {
 			new Notice('The annotation block itself cannot be annotated');
 			return;
 		}
-		const selector = captureSelector(body, from, to);
+		// Same rule as a new annotation, ignoring where this one sits now.
+		if (findConflictingAnnotation(note.annotations, note.outcomes, from, to, id)) {
+			new Notice('The selection overlaps an existing annotation — select text outside it');
+			return;
+		}
+		const selector = captureSelector(note.body, from, to);
 		this.patchAnnotation(path, id, { selector, dateModified: formatTimestamp(Date.now()) });
 		const state = this.states.get(path);
 		if (state) {
@@ -1332,163 +1265,46 @@ export default class MdAnnotationPlugin extends Plugin {
 		}
 	}
 
-	// ── Navigation & sidebar ─────────────────────────────────────────────────
+	// ── Navigation & sidebar (see navigation.ts) ─────────────────────────────
 
-	// Sidebar entry → the annotation in the note. Governed by the General-tab
-	// "Sidebar click jumps to text" toggle.
-	async jumpToAnnotation(path: string, id: string): Promise<void> {
-		if (!this.settings.sidebarClickJumpsToText) return;
-		const state = this.states.get(path);
-		const outcome = state?.outcomes.get(id);
-		if (!outcome || outcome.status !== 'matched') return;
-
-		let view = this.app.workspace.getActiveViewOfType(MarkdownView);
-		if (!view || view.file?.path !== path) {
-			await this.app.workspace.openLinkText(path, '', false);
-			view = this.app.workspace.getActiveViewOfType(MarkdownView);
-		}
-		if (!view || view.file?.path !== path) return;
-		const editor = view.editor;
-		const from = editor.offsetToPos(outcome.start);
-		const to = editor.offsetToPos(outcome.end);
-		editor.setSelection(from, to);
-		editor.scrollIntoView({ from, to }, true);
-		this.flashAnnotationInText(id);
+	jumpToAnnotation(path: string, id: string): Promise<void> {
+		return this.nav.jumpToAnnotation(path, id);
 	}
 
-	// ── Text ⇄ sidebar reveal / sync ─────────────────────────────────────────
-
-	// Called when annotated text or a comment marker is clicked in the editor or
-	// Reading view: open the sidebar, scroll to the entry, flash it, and focus
-	// its comment box (Update001 "jump the cursor to the Comment text box").
-	// Governed by the General-tab "Text click jumps to sidebar" toggle.
 	revealAnnotation(path: string, id: string): void {
-		if (!this.settings.textClickJumpsToSidebar) return;
-		void this.revealInSidebar(path, id, { flash: true, focus: true, activate: true });
+		this.nav.revealAnnotation(path, id);
 	}
 
-	// A gutter card was clicked: scroll the sidebar to the same entry, but only
-	// when it is already open. Opening it would move panes around underneath
-	// the click, and focusing its comment box would steal the caret from the
-	// card the user just clicked into — so this reveals without doing either.
 	revealFromGutter(path: string, id: string): void {
-		if (!this.hasSidebar()) return;
-		void this.revealInSidebar(path, id, { flash: true, focus: false, activate: false });
+		this.nav.revealFromGutter(path, id);
 	}
 
-	// Cursor moved in an editor — when sync is on and the sidebar is open, scroll
-	// it to the nearest entry.
 	onEditorSelectionChange(view: EditorView): void {
-		if (!this.settings.syncTextAndSidebar) return;
-		const path = editorViewPath(view);
-		if (path === null || !this.hasSidebar()) return;
-		const offset = view.state.selection.main.head;
-		if (this.syncTimer !== null) window.clearTimeout(this.syncTimer);
-		this.syncTimer = window.setTimeout(() => {
-			this.syncTimer = null;
-			const state = this.states.get(path);
-			if (!state) return;
-			const id = nearestAnnotationId(state.annotations, state.outcomes, offset);
-			if (id) void this.revealInSidebar(path, id, { flash: false, focus: false, activate: false });
-		}, SYNC_DEBOUNCE_MS);
+		this.nav.onEditorSelectionChange(view);
 	}
 
-	// The matched entry nearest the active editor's cursor (used to scroll the
-	// sidebar on open and when sync is switched on).
 	nearestToCursor(path: string): string | null {
-		const state = this.states.get(path);
-		if (!state) return null;
-		let offset = 0;
-		const view = this.app.workspace.getActiveViewOfType(MarkdownView);
-		if (view && view.file?.path === path) {
-			offset = view.editor.posToOffset(view.editor.getCursor('head'));
-		}
-		return nearestAnnotationId(state.annotations, state.outcomes, offset);
+		return this.nav.nearestToCursor(path);
 	}
 
-	private async revealInSidebar(
-		path: string,
-		id: string,
-		opts: { flash: boolean; focus: boolean; activate: boolean },
-	): Promise<void> {
-		this.pendingReveal = { path, id, flash: opts.flash, focus: opts.focus };
-		// Only an explicit click from the note brings the sidebar to the front;
-		// passive sync/open scrolling must not steal the right panel.
-		if (opts.activate) await this.activateSidebar();
-		// A newly created sidebar renders in onOpen and consumes the request;
-		// an already-open one needs a nudge.
-		this.notifyChange();
+	consumePendingReveal(path: string): PendingReveal | null {
+		return this.nav.consumePendingReveal(path);
 	}
 
-	consumePendingReveal(path: string): { id: string; flash: boolean; focus: boolean } | null {
-		const reveal = this.pendingReveal;
-		if (reveal && reveal.path === path) {
-			this.pendingReveal = null;
-			return { id: reveal.id, flash: reveal.flash, focus: reveal.focus };
-		}
-		return null;
+	flashAnnotationInText(id: string): void {
+		this.nav.flashAnnotationInText(id);
+	}
+
+	activateSidebar(): Promise<void> {
+		return this.nav.activateSidebar();
+	}
+
+	toggleSidebar(): Promise<void> {
+		return this.nav.toggleSidebar();
 	}
 
 	private hasSidebar(): boolean {
-		return this.app.workspace.getLeavesOfType(SIDEBAR_VIEW_TYPE).length > 0;
-	}
-
-	// Briefly highlight every rendered occurrence of an annotation in the note
-	// (Update001 "Flash … Comment icon … when SB entry is active"). Public so the
-	// sidebar can also fire it when you click into an entry's Note field
-	// (Update003) — the flash points out where that entry lives in the text.
-	flashAnnotationInText(id: string): void {
-		const selector = `[data-mdann-id="${CSS.escape(id)}"]`;
-		this.app.workspace.iterateAllLeaves((leaf) => {
-			for (const el of Array.from(leaf.view.containerEl.querySelectorAll(selector))) {
-				const node = el as HTMLElement;
-				node.addClass('mdann-flash-text');
-				window.setTimeout(() => node.removeClass('mdann-flash-text'), TEXT_FLASH_MS);
-			}
-		});
-	}
-
-	async activateSidebar(): Promise<void> {
-		const existing = this.app.workspace.getLeavesOfType(SIDEBAR_VIEW_TYPE)[0];
-		if (existing) {
-			await this.app.workspace.revealLeaf(existing);
-			return;
-		}
-		const leaf = this.app.workspace.getRightLeaf(false);
-		if (!leaf) return;
-		await leaf.setViewState({ type: SIDEBAR_VIEW_TYPE, active: true });
-		await this.app.workspace.revealLeaf(leaf);
-	}
-
-	// Ribbon icon / command entry point: closes the sidebar if it's the
-	// front-most tab in an expanded right split, otherwise reveals it (same
-	// as activateSidebar). Other call sites (new comment, explicit reveal
-	// from the note) always want a reveal and must keep calling
-	// activateSidebar directly — they must never toggle the sidebar shut.
-	async toggleSidebar(): Promise<void> {
-		const existing = this.app.workspace.getLeavesOfType(SIDEBAR_VIEW_TYPE)[0];
-		// getActiveViewOfType tracks keyboard focus, not on-screen visibility —
-		// with the editor focused (the common case) it reports null even while
-		// the sidebar is plainly showing. offsetParent is null only when the
-		// element (or an ancestor) isn't rendered, e.g. a background tab behind
-		// another one in the same split, so it reflects real visibility instead.
-		const visible =
-			existing !== undefined &&
-			!this.app.workspace.rightSplit.collapsed &&
-			existing.view.containerEl.offsetParent !== null;
-		if (visible) {
-			// detach() + a manual rightSplit.collapse() (tried in v1.0.16-1.0.18)
-			// still left the pane visible in some layouts. Obsidian's own core
-			// "Toggle the right sidebar" command is what its native collapse arrow
-			// runs, so delegate to it rather than keep reimplementing that
-			// collapse ourselves — it leaves the leaf (and any other tabs sharing
-			// the split, e.g. Backlinks) intact and just hides the pane.
-			(this.app as AppWithCommands).commands.executeCommandById(
-				TOGGLE_RIGHT_SIDEBAR_COMMAND_ID,
-			);
-			return;
-		}
-		await this.activateSidebar();
+		return this.nav.hasSidebar();
 	}
 
 	activeMarkdownFile(): TFile | null {
@@ -1503,7 +1319,7 @@ export default class MdAnnotationPlugin extends Plugin {
 		return () => this.changeListeners.delete(listener);
 	}
 
-	private notifyChange(): void {
+	notifyChange(): void {
 		for (const listener of this.changeListeners) listener();
 		// Reading view has no equivalent of the editor's decoration pass, so its
 		// gutters are refreshed from the same signal the sidebar listens to.

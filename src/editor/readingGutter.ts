@@ -20,7 +20,7 @@ import { numberComments } from '../core/ordering';
 import type { GutterSide, MdAnnotationSettings } from '../core/settings';
 import { GUTTER_DEFAULT_WIDTH, clampGutterWidth } from '../core/settings';
 import type { Annotation } from '../core/types';
-import type { GutterContent, GutterHost, GutterTypes, Placement } from './gutterCards';
+import type { Card, GutterContent, GutterHost, GutterTypes, Placement } from './gutterCards';
 import {
 	CardLayers,
 	MIN_TEXT_WIDTH,
@@ -222,7 +222,10 @@ export class ReadingGutter {
 		const originX = scrollRect.left - scroller.scrollLeft;
 		const originY = scrollRect.top - scroller.scrollTop;
 
+		// Reads first, one batched size pass, then the heights — see
+		// GutterCards.autoSizeAll.
 		const items: Placement[] = [];
+		const shown: Array<{ id: string; card: Card; top: number }> = [];
 		for (const [id, card] of this.cards.cards) {
 			const anchor = sizer.querySelector<HTMLElement>(`[data-mdann-id="${CSS.escape(id)}"]`);
 			const rect = anchor?.getBoundingClientRect();
@@ -232,13 +235,11 @@ export class ReadingGutter {
 				items.push({ id, side: card.side, anchorY: null, height: 0 });
 				continue;
 			}
-			this.cards.autoSize(card);
-			items.push({
-				id,
-				side: card.side,
-				anchorY: rect.top - originY,
-				height: card.root.offsetHeight,
-			});
+			shown.push({ id, card, top: rect.top });
+		}
+		this.cards.autoSizeAll(shown.map((s) => s.card));
+		for (const { id, card, top } of shown) {
+			items.push({ id, side: card.side, anchorY: top - originY, height: card.root.offsetHeight });
 		}
 
 		const style = this.doc.defaultView?.getComputedStyle(sizer);

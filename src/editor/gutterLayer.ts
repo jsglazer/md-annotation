@@ -17,7 +17,7 @@ import { numberComments } from '../core/ordering';
 import type { GutterSide, MdAnnotationSettings } from '../core/settings';
 import { GUTTER_DEFAULT_WIDTH, clampGutterWidth } from '../core/settings';
 import type { Annotation } from '../core/types';
-import type { GutterContent, GutterHost, GutterTypes, Placement } from './gutterCards';
+import type { Card, GutterContent, GutterHost, GutterTypes, Placement } from './gutterCards';
 import {
 	CardLayers,
 	MIN_TEXT_WIDTH,
@@ -204,21 +204,20 @@ export class EditorGutter {
 		const originX = scrollRect.left - scroller.scrollLeft;
 		const originY = scrollRect.top - scroller.scrollTop;
 
+		// Read every anchor first, size the visible cards in one batch, then
+		// read their heights: interleaving a size write with each card's reads
+		// would force one reflow per card.
 		const items: Placement[] = [];
+		const shown: Array<{ id: string; card: Card; top: number }> = [];
 		for (const [id, card] of this.cards.cards) {
 			const anchor = this.anchors.get(id);
 			const coords = anchor === undefined ? null : anchorCoords(view, id, anchor);
-			if (!coords) {
-				items.push({ id, side: card.side, anchorY: null, height: 0 });
-				continue;
-			}
-			this.cards.autoSize(card);
-			items.push({
-				id,
-				side: card.side,
-				anchorY: coords.top - originY,
-				height: card.root.offsetHeight,
-			});
+			if (!coords) items.push({ id, side: card.side, anchorY: null, height: 0 });
+			else shown.push({ id, card, top: coords.top });
+		}
+		this.cards.autoSizeAll(shown.map((s) => s.card));
+		for (const { id, card, top } of shown) {
+			items.push({ id, side: card.side, anchorY: top - originY, height: card.root.offsetHeight });
 		}
 
 		// The content element carries the gutter padding, so each freed strip runs
