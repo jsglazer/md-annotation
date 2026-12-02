@@ -20,9 +20,13 @@ MD Annotation is the delimiter-free successor to [Annotation Manager](https://gi
 
   Line-delimited JSON means a sync or Git merge conflict corrupts at most one line — every other annotation still loads, and the damaged line is preserved verbatim and flagged in the sidebar instead of being deleted. The block can be **hidden from view** (see [Note layout](#note-layout)) without moving it out of the file.
 
+  Every `%` inside the JSON is written as the escape `\u0025` (the same character to any JSON reader). Obsidian ends a `%%` comment at the next `%%` *anywhere*, so a quote or comment containing `%%` — say, a highlight next to an inline `%%note%%` — would otherwise close the block early and leak the rest of it into Reading View. Blocks written before v1.0.29 still read as they are.
+
+  A `%%md-annotation` line inside a fenced code block (` ``` ` or `~~~`) is ignored, so a note can show an example of the format without it being taken for the real block. Text typed or synced *below* the block is treated as note text: it highlights in the right place, and moves back above the block the next time the plugin writes it.
+
   > Before v1.0.20 this field was called `format`. Both spellings are read, and a note still on the old key is rewritten onto `category` the first time the plugin parses it — no action needed, and nothing else in the line changes.
 - **Rendering** — highlights are applied transiently: CodeMirror decorations in Live Preview / Source mode, wrapped spans in Reading View. Nothing is ever written into the body text.
-- **Writing back** — when the plugin has to update the block (a self-healed selector, a comment you typed, a status change) and the note is open for editing, the edit goes **through that editor** rather than to disk behind it, outside the undo history. Obsidian therefore has nothing to merge, so editing near an annotation no longer raises *"File modified externally, merging changes automatically"*, and ⌘Z still undoes your own typing. Notes no editor holds are written to the vault as before.
+- **Writing back** — when the plugin has to update the block (a self-healed selector, a comment you typed, a status change) and the note is open for editing, the edit goes **through that editor** rather than to disk behind it, outside the undo history. Obsidian therefore has nothing to merge, so editing near an annotation no longer raises *"File modified externally, merging changes automatically"*, and ⌘Z still undoes your own typing. Notes no editor holds are written to the vault as before. Writes wait half a second so a burst of changes becomes one edit. Until a write lands, the plugin shows the note as it will be, so a new highlight, a status change or a delete doesn't flicker back if you keep typing. Renaming or moving a note (or its folder) inside that half second carries the waiting edits along to the new path, and a write that still can't be made raises a notice instead of failing silently.
 - **Tables** — Obsidian renders a table as its own block, so annotations inside one are drawn through the same path Reading View uses rather than as editor decorations. The plugin works out which cell it is looking at by matching the rendered table's shape back to the table in the note, then places the annotation at its exact offset within that cell. If a note contains two structurally identical tables there is no way to tell them apart, so it leaves those annotations undrawn rather than risk putting them in the wrong table — they stay intact and editable in the sidebar.
 - **Margin cards** — the optional gutter draws each note as a card in the margin, level with the line it belongs to. In the editor the positions come from CodeMirror's own geometry; in Reading View they are measured from the rendered spans. Both share the same card, so a note reads and edits identically wherever you are.
 - **Self-healing** — when an edit shifts a highlight and it re-resolves with high confidence, the refreshed selector is saved back automatically. Low-confidence or ambiguous matches are flagged as *orphaned* — the plugin never guesses. **Fix orphans** searches again at a lower confidence bar when you ask it to (see below).
@@ -34,6 +38,8 @@ The two are distinguished by whether text is selected when you run the single **
 
 - **Annotation** — text is selected → the selection is highlighted in one of your categories.
 - **Comment** — nothing is selected → a small 💬 marker icon is inserted at the cursor, anchored purely by its surrounding context (an empty-quote point selector). Click the marker to open the sidebar and write the comment.
+
+Annotations never nest. A selection that overlaps an existing highlight in any way (inside it, around it or partly over it) is refused with a notice, and so is a comment placed inside a highlight or a highlight that would swallow a comment marker. Annotations that only touch at an edge are fine. The same rule applies to **Apply - _name_**, **Re-anchor to selection** and **Paste with annotations**.
 
 ## Features
 
@@ -163,7 +169,8 @@ Copying text the ordinary way copies only the characters — the selectors stay 
 
 Details worth knowing:
 
-- Each pasted annotation gets a **fresh id** — two notes never share one — while its **author, category, comment, status and created date** come across unchanged. The modified date is stamped at paste time.
+- Pasting into the middle of an existing annotation inserts the text but leaves its annotations behind, with a notice, since they would land inside another annotation.
+- Each pasted annotation gets a **fresh id** — two notes never share one, and no two in one paste collide — while its **author, category, comment, status and created date** come across unchanged. The modified date is stamped at paste time.
 - An annotation the selection **cuts in half** travels with its quote clipped to the copied portion; it re-anchors on context at the destination. Comments travel when their marker falls inside the selection.
 - **Orphaned** annotations stay behind — there's no text to copy them from.
 - The stash lives in memory for the session: it doesn't survive a restart, and it doesn't reach another Obsidian window. Copy again in the new session and paste as normal.
@@ -198,6 +205,8 @@ await api.getAllAnnotations();    // [{ path, annotations }] for the whole vault
 ```
 
 Each `Annotation` has `id`, `type` (`'highlight'` | `'comment'`), `category`, `selector` (`{ exact, prefix, suffix }`), `comment`, `author`, `status` (`'open'` | `'closed'`), and `dateCreate` / `dateModified` / `dateClosed`. Returned objects are deep copies — mutate them freely without touching plugin state or note data.
+
+For a note the plugin already has open, the API answers from the plugin's own state, so it matches the sidebar, including edits that haven't been saved to disk yet. Other notes are read from the vault and cached until the file changes, so a `getAllAnnotations()` table that re-renders doesn't re-read the whole vault each time.
 
 For compatibility with script blocks written before v1.0.20, each returned object **also** carries a `format` key holding the same value as `category`.
 
