@@ -512,10 +512,11 @@ export const HIGHLIGHT_CLASS = 'mdann-hl';
 export const BODY_END_LINE_CLASS = 'mdann-body-end';
 export const COMMENT_CLASS = 'mdann-comment';
 export const MARKER_CLASS = 'mdann-marker';
-// An element inserted purely so the Reading-view gutter has something to
-// measure: it carries the annotation id but no visible styling of its own,
-// used where the annotation itself is deliberately not being drawn (colouring
-// switched off, or comment markers hidden) yet its card is still wanted.
+// An EMPTY element inserted purely so the gutter has something to measure when
+// a point comment's marker is hidden but its card is still wanted. Its rule in
+// styles.css is a zero-width inline-block, so it must never go on a span that
+// wraps note text: the text would collapse and the words after it would be
+// drawn on top. Wrapped text uses unstyledHighlightClasses() instead.
 export const ANCHOR_CLASS = 'mdann-anchor';
 // Painted onto an element the plugin does not own — an Obsidian Live Preview
 // widget, or a rendered math container in Reading view — when an annotation
@@ -523,6 +524,13 @@ export const ANCHOR_CLASS = 'mdann-anchor';
 // `span.mdann-hl` and unwraps what it finds, which would tear apart the
 // foreign element. Its own rule in styles.css mirrors the highlight colours.
 export const WIDGET_HL_CLASS = 'mdann-widget-hl';
+
+// Classes for text wrapped only so the gutter and click-to-sidebar have a handle
+// on it, with formatting switched off for its type. Without the inline colour
+// properties a styled highlight carries, HIGHLIGHT_CLASS inherits everything.
+export function unstyledHighlightClasses(): string {
+	return HIGHLIGHT_CLASS;
+}
 
 export function categoryClass(categoryName: string): string {
 	return 'mdann-f-' + categoryName.replace(/[^a-zA-Z0-9_-]/g, '-');

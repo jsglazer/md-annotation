@@ -74,7 +74,8 @@ body.theme-dark .mdann-marker-plain {
 /* Invisible position marker inserted in the Reading view when an annotation is
    not being drawn but its gutter card still needs something to align to. The
    width is zero, so it never affects the rendered text; the height gives the
-   gutter a line-height's worth of box to measure. */
+   gutter a line-height's worth of box to measure. Only for empty elements: on
+   a span holding note text, the zero width would collapse that text. */
 .mdann-anchor {
 	display: inline-block;
 	width: 0;

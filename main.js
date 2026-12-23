@@ -1347,6 +1347,9 @@ var COMMENT_CLASS = "mdann-comment";
 var MARKER_CLASS = "mdann-marker";
 var ANCHOR_CLASS = "mdann-anchor";
 var WIDGET_HL_CLASS = "mdann-widget-hl";
+function unstyledHighlightClasses() {
+  return HIGHLIGHT_CLASS;
+}
 function categoryClass(categoryName) {
   return "mdann-f-" + categoryName.replace(/[^a-zA-Z0-9_-]/g, "-");
 }
@@ -2874,7 +2877,7 @@ function drawAnnotations(child, items, host, path, state) {
     const styled = annotation.type === "highlight" ? settings.annotationFormattingEnabled : settings.commentsFormattingEnabled;
     if (!styled) {
       if (!gutterWants(annotation)) continue;
-      child.tryWrap(selector, `${HIGHLIGHT_CLASS} ${ANCHOR_CLASS}`, {}, annotation.id, reveal, at);
+      child.tryWrap(selector, unstyledHighlightClasses(), {}, annotation.id, reveal, at);
       continue;
     }
     child.tryWrap(

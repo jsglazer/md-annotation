@@ -27,6 +27,7 @@ import {
 	highlightClasses,
 	highlightStyleVars,
 	markerClasses,
+	unstyledHighlightClasses,
 } from '../core/settings';
 import type { Annotation, TextQuoteSelector } from '../core/types';
 import type { FileAnnotationState } from '../state';
@@ -443,7 +444,7 @@ function drawAnnotations(
 			// so the gutter (and a click-to-sidebar) still has a handle on it,
 			// or skip it entirely when neither is wanted.
 			if (!gutterWants(annotation)) continue;
-			child.tryWrap(selector, `${HIGHLIGHT_CLASS} ${ANCHOR_CLASS}`, {}, annotation.id, reveal, at);
+			child.tryWrap(selector, unstyledHighlightClasses(), {}, annotation.id, reveal, at);
 			continue;
 		}
 		child.tryWrap(

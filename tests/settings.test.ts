@@ -12,6 +12,9 @@ import {
 	categoryClass,
 	gutterStyleVars,
 	highlightClasses,
+	unstyledHighlightClasses,
+	ANCHOR_CLASS,
+	HIGHLIGHT_CLASS,
 	highlightStyleVars,
 	isValidFontSize,
 	makeCategoryStyle,
@@ -165,6 +168,16 @@ describe('highlightStyleVars', () => {
 		if (!yellow) throw new Error('default format missing');
 		yellow.fontSize = '1.2em';
 		expect(highlightStyleVars('highlight', 'Yellow', s)['font-size']).toBe('1.2em');
+	});
+});
+
+describe('unstyledHighlightClasses', () => {
+	// Update018: the zero-width anchor class on wrapped text collapsed it, so the
+	// following words were drawn over it.
+	it('marks wrapped text for teardown without the zero-width anchor class', () => {
+		const classes = unstyledHighlightClasses().split(' ');
+		expect(classes).toContain(HIGHLIGHT_CLASS);
+		expect(classes).not.toContain(ANCHOR_CLASS);
 	});
 });
 
