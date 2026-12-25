@@ -269,7 +269,6 @@ export class MdAnnotationSettingTab extends PluginSettingTab {
 	// Note Toolbar has no API for third-party styling, so the tab simply says
 	// so when the plugin is not installed — there is nothing to point at.
 	private renderToolbarTab(containerEl: HTMLElement): void {
-		// eslint-disable-next-line obsidianmd/ui/sentence-case -- 'Note Toolbar' is the plugin's own name
 		new Setting(containerEl).setName('Note Toolbar buttons').setHeading();
 
 		if (!isNoteToolbarAvailable(this.app)) {
@@ -661,7 +660,6 @@ export class MdAnnotationSettingTab extends PluginSettingTab {
 	// ── Annotations tab ──────────────────────────────────────────────────────
 
 	private renderAnnotationsTab(containerEl: HTMLElement): void {
-		// eslint-disable-next-line obsidianmd/ui/sentence-case -- heading text specified by design
 		new Setting(containerEl).setName('Annotation Visibility').setHeading();
 		this.renderToggle(
 			containerEl,
@@ -674,12 +672,10 @@ export class MdAnnotationSettingTab extends PluginSettingTab {
 		);
 
 		containerEl.createEl('p', {
-			// eslint-disable-next-line obsidianmd/ui/sentence-case -- 'Gutter' names a tab in this settings pane
 			text: 'Margin cards for annotations live on the Gutter tab.',
 			cls: 'setting-item-description',
 		});
 
-		// eslint-disable-next-line obsidianmd/ui/sentence-case -- heading text specified by design
 		new Setting(containerEl).setName('Annotation Categories').setHeading();
 		containerEl.createEl('p', {
 			text:
@@ -897,7 +893,6 @@ export class MdAnnotationSettingTab extends PluginSettingTab {
 		picker.value = isValidHex(opt.color) ? opt.color : '#888888';
 		const hex = wrap.createEl('input', {
 			cls: 'mdann-grid-hex',
-			// eslint-disable-next-line obsidianmd/ui/sentence-case -- '#hex' is a hex-notation placeholder, not prose
 			attr: { type: 'text', maxlength: '7', placeholder: '#hex', spellcheck: 'false' },
 		});
 		hex.value = isValidHex(opt.color) ? opt.color : '';
@@ -982,7 +977,6 @@ export class MdAnnotationSettingTab extends PluginSettingTab {
 		);
 
 		containerEl.createEl('p', {
-			// eslint-disable-next-line obsidianmd/ui/sentence-case -- 'Gutter' names a tab in this settings pane
 			text: 'Margin cards for comments live on the Gutter tab.',
 			cls: 'setting-item-description',
 		});

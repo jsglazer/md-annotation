@@ -4209,7 +4209,6 @@ var MdAnnotationSettingTab = class extends import_obsidian6.PluginSettingTab {
       }
     );
     containerEl.createEl("p", {
-      // eslint-disable-next-line obsidianmd/ui/sentence-case -- 'Gutter' names a tab in this settings pane
       text: "Margin cards for annotations live on the Gutter tab.",
       cls: "setting-item-description"
     });
@@ -4387,7 +4386,6 @@ var MdAnnotationSettingTab = class extends import_obsidian6.PluginSettingTab {
     picker.value = isValidHex2(opt.color) ? opt.color : "#888888";
     const hex = wrap.createEl("input", {
       cls: "mdann-grid-hex",
-      // eslint-disable-next-line obsidianmd/ui/sentence-case -- '#hex' is a hex-notation placeholder, not prose
       attr: { type: "text", maxlength: "7", placeholder: "#hex", spellcheck: "false" }
     });
     hex.value = isValidHex2(opt.color) ? opt.color : "";
@@ -4462,7 +4460,6 @@ var MdAnnotationSettingTab = class extends import_obsidian6.PluginSettingTab {
       }
     );
     containerEl.createEl("p", {
-      // eslint-disable-next-line obsidianmd/ui/sentence-case -- 'Gutter' names a tab in this settings pane
       text: "Margin cards for comments live on the Gutter tab.",
       cls: "setting-item-description"
     });

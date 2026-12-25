@@ -29,6 +29,14 @@ export default tseslint.config(
 				{
 					// "MD Annotation" is the plugin's proper name (a brand).
 					brands: ['MD Annotation'],
+					ignoreRegex: [
+						// Another plugin's own name.
+						'^Note Toolbar buttons$',
+						// Headings worded this way by design.
+						'^Annotation (Visibility|Categories)$',
+						// "Gutter" names a tab in the settings pane.
+						'^Margin cards for \\w+ live on the Gutter tab\\.$',
+					],
 				},
 			],
 		},
